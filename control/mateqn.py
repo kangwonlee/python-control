@@ -47,12 +47,12 @@ except ImportError:
 try:
     from slycot import sb04qd
 except ImportError:
-    sb0qmd = None
+    sb04qd = None
 
 try:
     from slycot import sg03ad
 except ImportError:
-    sb04ad = None
+    sg03ad = None
 
 __all__ = ['lyap', 'dlyap', 'dare', 'care']
 
@@ -102,6 +102,19 @@ def lyap(A, Q, C=None, E=None, method=None):
     -------
     X : 2D array
         Solution to the Lyapunov or Sylvester equation.
+
+    Notes
+    -----
+    For the generalized Lyapunov equation, method='slycot' uses the
+    SLICOT routine SG03AD, based on the generalized Schur method of
+    Penzl [1]_, which also handles singular E.  With method='scipy', the
+    equation is transformed to a standard Lyapunov equation, which
+    requires E to be nonsingular.
+
+    References
+    ----------
+    .. [1] Penzl, T., "Numerical solution of generalized Lyapunov
+       equations", Advances in Computational Mathematics, 8:33-48, 1998.
 
     """
     # Decide what method to use
@@ -162,8 +175,22 @@ def lyap(A, Q, C=None, E=None, method=None):
         _check_shape(E, n, n, square=True, name="E")
 
         if method == 'scipy':
-            raise ControlArgument(
-                "method='scipy' not valid for generalized Lyapunov equation")
+            # Transform to a standard Lyapunov equation by multiplying
+            # from the left by inv(E) and from the right by inv(E).T:
+            #
+            #     (E^-1 A) X + X (E^-1 A)^T + E^-1 Q E^-T = 0
+            #
+            # This requires E to be nonsingular; the SLICOT routine
+            # SG03AD used by method='slycot' (based on the generalized
+            # Schur method of Penzl (1998)) also handles singular E.
+            try:
+                At = solve(E, A)
+                Qt = solve(E, solve(E, Q).T).T
+            except np.linalg.LinAlgError:
+                raise ControlArgument(
+                    "method='scipy' requires E to be nonsingular; "
+                    "use method='slycot' (SLICOT sg03ad) for singular E")
+            return sp.linalg.solve_continuous_lyapunov(At, -Qt)
 
         # Make sure we have access to the write Slycot routine
         try:
@@ -229,6 +256,24 @@ def dlyap(A, Q, C=None, E=None, method=None):
     X : 2D array (or matrix)
         Solution to the Lyapunov or Sylvester equation.
 
+    Notes
+    -----
+    For the generalized Lyapunov equation, method='slycot' uses the
+    SLICOT routine SG03AD, based on the generalized Schur method of
+    Penzl [1]_, which also handles singular E.  With method='scipy', the
+    equation is transformed to a standard Lyapunov equation, which
+    requires E to be nonsingular.
+
+    For the Sylvester equation, method='slycot' uses the
+    Hessenberg-Schur method of the SLICOT routine SB04QD, with O(n^3 +
+    m^3) cost.  With method='scipy', the equation is solved as a
+    Kronecker product linear system, with O((n m)^3) cost.
+
+    References
+    ----------
+    .. [1] Penzl, T., "Numerical solution of generalized Lyapunov
+       equations", Advances in Computational Mathematics, 8:33-48, 1998.
+
     """
     # Decide what method to use
     method = _slycot_or_scipy(method)
@@ -279,8 +324,18 @@ def dlyap(A, Q, C=None, E=None, method=None):
         _check_shape(C, n, m, name="C")
 
         if method == 'scipy':
-            raise ControlArgument(
-                "method='scipy' not valid for Sylvester equation")
+            # Solve the discrete-time Sylvester equation
+            #
+            #     A X Q^T - X + C = 0
+            #
+            # as the linear system (kron(Q, A) - I) vec(X) = -vec(C),
+            # using column-major (Fortran) vec ordering, for which
+            # vec(A X Q^T) = kron(Q, A) vec(X).  This costs O((n m)^3)
+            # flops versus the O(n^3 + m^3) Hessenberg-Schur method of
+            # the SLICOT routine SB04QD used by method='slycot'.
+            H = np.kron(Q, A) - np.eye(n * m)
+            x = np.linalg.solve(H, -C.flatten(order='F'))
+            return x.reshape((n, m), order='F')
 
         # Solve the Sylvester equation by calling Slycot function sb04qd
         X = sb04qd(n, m, -A, Q.T, C)
@@ -292,8 +347,22 @@ def dlyap(A, Q, C=None, E=None, method=None):
         _check_shape(E, n, n, square=True, name="E")
 
         if method == 'scipy':
-            raise ControlArgument(
-                "method='scipy' not valid for generalized Lyapunov equation")
+            # Transform to a standard Lyapunov equation by multiplying
+            # from the left by inv(E) and from the right by inv(E).T:
+            #
+            #     (E^-1 A) X (E^-1 A)^T - X + E^-1 Q E^-T = 0
+            #
+            # This requires E to be nonsingular; the SLICOT routine
+            # SG03AD used by method='slycot' (based on the generalized
+            # Schur method of Penzl (1998)) also handles singular E.
+            try:
+                At = solve(E, A)
+                Qt = solve(E, solve(E, Q).T).T
+            except np.linalg.LinAlgError:
+                raise ControlArgument(
+                    "method='scipy' requires E to be nonsingular; "
+                    "use method='slycot' (SLICOT sg03ad) for singular E")
+            return sp.linalg.solve_discrete_lyapunov(At, Qt)
 
         # Solve the generalized Lyapunov equation by calling Slycot
         # function sg03ad
