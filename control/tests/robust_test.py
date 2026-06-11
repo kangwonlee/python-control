@@ -9,7 +9,6 @@ from control.robust import augw, h2syn, hinfsyn, mixsyn
 
 class TestHinf:
 
-    @pytest.mark.slycot
     def testHinfsyn(self):
         """Test hinfsyn"""
         p = ss(-1, [[1, 1]], [[1], [1]], [[0, 1], [1, 0]])
@@ -31,7 +30,6 @@ class TestHinf:
 
 class TestH2:
 
-    @pytest.mark.slycot
     def testH2syn(self):
         """Test h2syn"""
         p = ss(-1, [[1, 1]], [[1], [1]], [[0, 1], [1, 0]])
@@ -329,7 +327,6 @@ class TestMixsyn:
     """Test control.robust.mixsyn"""
 
     # it's a relatively simple wrapper; compare results with augw, hinfsyn
-    @pytest.mark.slycot
     def testSiso(self):
         """mixsyn with SISO system"""
         # Skogestad+Postlethwaite, Multivariable Feedback Control, 1st Ed., Example 2.11
