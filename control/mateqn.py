@@ -328,14 +328,36 @@ def dlyap(A, Q, C=None, E=None, method=None):
             #
             #     A X Q^T - X + C = 0
             #
-            # as the linear system (kron(Q, A) - I) vec(X) = -vec(C),
-            # using column-major (Fortran) vec ordering, for which
-            # vec(A X Q^T) = kron(Q, A) vec(X).  This costs O((n m)^3)
-            # flops versus the O(n^3 + m^3) Hessenberg-Schur method of
-            # the SLICOT routine SB04QD used by method='slycot'.
-            H = np.kron(Q, A) - np.eye(n * m)
-            x = np.linalg.solve(H, -C.flatten(order='F'))
-            return x.reshape((n, m), order='F')
+            # by the Bartels-Stewart method, matching the complexity of
+            # the Hessenberg-Schur algorithm of the SLICOT routine
+            # SB04QD used by method='slycot' (Golub, Nash, and Van
+            # Loan, 1979): with complex Schur forms A = U Ta U^H and
+            # Q^T = V Tq V^H and Y = U^H X V, the transformed equation
+            # Ta Y Tq - Y + U^H C V = 0 is solved column by column,
+            # each column requiring one triangular solve.  O(n^3 + m^3)
+            # flops overall.
+            Ta, U = sp.linalg.schur(A, output='complex')
+            Tq, V = sp.linalg.schur(Q.T, output='complex')
+            Ct = U.conj().T @ C @ V
+            # Solvability requires lam_A * lam_Q != 1 for all pairs of
+            # eigenvalues (the diagonals of the triangular factors)
+            if np.min(np.abs(np.outer(np.diag(Tq), np.diag(Ta)) - 1.)) \
+                    < finfo(float).eps * max(
+                        1., np.abs(np.diag(Ta)).max()
+                        * np.abs(np.diag(Tq)).max()):
+                raise ControlArgument(
+                    "A and Q have a pair of eigenvalues whose product "
+                    "is (almost) equal to 1; the discrete-time "
+                    "Sylvester equation is singular")
+            Y = np.empty((n, m), dtype=complex)
+            TaY = np.empty((n, m), dtype=complex)   # running Ta @ Y
+            In = np.eye(n)
+            for k in range(m):
+                rhs = -Ct[:, k] - TaY[:, :k] @ Tq[:k, k]
+                Y[:, k] = sp.linalg.solve_triangular(
+                    Tq[k, k] * Ta - In, rhs)
+                TaY[:, k] = Ta @ Y[:, k]
+            return np.real(U @ Y @ V.conj().T)
 
         # Solve the Sylvester equation by calling Slycot function sb04qd
         X = sb04qd(n, m, -A, Q.T, C)
