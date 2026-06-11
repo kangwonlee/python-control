@@ -299,81 +299,228 @@ def _place_select_poles(poles, movable):
     return np.array(targets)
 
 
-def _place_sequential(A, B, poles):
-    """Multi-input pole placement allowing repeated poles (Varga, 1981).
+def _real_block_diag(targets):
+    """Real block-diagonal matrix with the given (self-conjugate) spectrum.
 
-    Used when scipy.signal.place_poles refuses repeated poles with
-    multiplicity greater than rank(B) in the multi-input case.  Assigns
-    one real eigenvalue or one complex conjugate pair at a time: the
-    eigenvalue to be moved is brought to the trailing position of a real
-    Schur form of the current closed loop and replaced via a feedback
-    that acts only on the trailing 1x1 or 2x2 block, leaving all other
-    eigenvalues untouched (cf. SLICOT routine SB01BD).
+    Real eigenvalues become 1x1 blocks; complex conjugate pairs become
+    2x2 blocks [[re, im], [-im, re]].
     """
-    n = A.shape[0]
-    nin = B.shape[1]
+    blocks = []
+    for value, size in _conjugate_groups(targets):
+        if size == 1:
+            blocks.append(np.array([[value.real]]))
+        else:
+            blocks.append(np.array([[value.real, value.imag],
+                                    [-value.imag, value.real]]))
+    return sp.linalg.block_diag(*blocks)
+
+
+def _place_sylvester(A, B, targets):
+    """Pole placement via a Sylvester equation (Bhattacharyya-de Souza).
+
+    Solves A X - X M = B G for a random G, where M is a real
+    block-diagonal matrix with the target spectrum; then K = G X^{-1}
+    assigns eig(A - B K) = eig(M).  O(n^3), in contrast to the iterative
+    scipy.signal.place_poles, which becomes very slow for large n.
+
+    Requires eig(A) and the targets to be disjoint; when they overlap
+    (e.g. some eigenvalues are kept in place), a small preliminary
+    random feedback K0 shifts the spectrum of A first.
+
+    Returns the gain matrix, or None if no attempt produced the target
+    spectrum to within a verification tolerance (e.g. for repeated
+    targets with multiplicity greater than the number of inputs, where
+    X is structurally singular) -- callers should then fall back to
+    other methods.
+
+    [1] Bhattacharyya S.P. and de Souza E. "Pole assignment via
+        Sylvester's equation."  Systems & Control Letters, Vol. 1,
+        pp. 261-263, 1982.
+    """
+    n, nin = B.shape
+    targets = np.atleast_1d(np.asarray(targets, dtype=complex))
+    M = _real_block_diag(targets)
+    scale = max(1.0, np.linalg.norm(A, 2))
+    bnorm = max(np.linalg.norm(B, 2), np.finfo(float).tiny)
+    atol = 1e-7 * max(1.0, np.max(np.abs(targets)))
+    tsorted = np.sort_complex(targets)
+    rng = np.random.default_rng(1234)
+
+    best_K, best_err = None, np.inf
+    K0 = np.zeros((nin, n))
+    A_shift = A
+    for attempt in range(8):
+        # The Sylvester equation requires eig(A_shift) and the targets
+        # to be disjoint; shift overlapping eigenvalues with a small
+        # random feedback (also retried if an attempt fails)
+        eigs = np.linalg.eigvals(A_shift)
+        if np.min(np.abs(eigs[:, np.newaxis] - targets)) < 1e-6 * scale:
+            K0 = rng.standard_normal((nin, n)) * (0.1 * scale / bnorm)
+            A_shift = A - B @ K0
+            eigs = np.linalg.eigvals(A_shift)
+            if np.min(np.abs(eigs[:, np.newaxis] - targets)) \
+                    < 1e-6 * scale:
+                continue
+        G = rng.standard_normal((nin, n))
+        try:
+            X = sp.linalg.solve_sylvester(A_shift, -M, B @ G)
+            K = np.linalg.solve(X.T, G.T).T + K0
+        except np.linalg.LinAlgError:
+            continue
+        achieved = np.sort_complex(np.linalg.eigvals(A - B @ K))
+        err = np.max(np.abs(achieved - tsorted))
+        if err < best_err:
+            best_K, best_err = K, err
+        if best_err <= atol:
+            break
+    return best_K if best_err <= atol else None
+
+
+def _schur_active_blocks(T, start):
+    """List the diagonal blocks of a real Schur matrix from row `start`.
+
+    Returns a list of tuples (position, size, eigenvalue); for a 2x2
+    block the eigenvalue with positive imaginary part is reported.
+    """
+    n = T.shape[0]
+    blocks, k = [], start
+    while k < n:
+        if k + 1 < n and T[k + 1, k] != 0.0:
+            ev = np.linalg.eigvals(T[k:k + 2, k:k + 2])
+            blocks.append((k, 2, ev[np.argmax(ev.imag)]))
+            k += 2
+        else:
+            blocks.append((k, 1, complex(T[k, k], 0.0)))
+            k += 1
+    return blocks
+
+
+def _schur_swap_down(T, Z, pos, stop):
+    """Move a diagonal Schur block down by adjacent orthogonal swaps.
+
+    Moves the block starting at (0-based) row `pos` of the real Schur
+    matrix `T` down until it starts at row `stop`, swapping with one
+    adjacent block at a time (LAPACK dtrexc) and accumulating the
+    transformations in `Z`.  Returns (T, Z, success).
+    """
+    from scipy.linalg import lapack
+    n = T.shape[0]
+    s = 2 if pos + 1 < n and T[pos + 1, pos] != 0.0 else 1
+    while pos < stop:
+        nxt = pos + s          # start of the block below
+        s2 = 2 if nxt + 1 < n and T[nxt + 1, nxt] != 0.0 else 1
+        Tn, Zn, info = lapack.dtrexc(T, Z, nxt + 1, pos + 1, wantq=1)
+        if info != 0:
+            return T, Z, False
+        T, Z = Tn, Zn
+        pos += s2
+    return T, Z, True
+
+
+def _schur_swap_up(T, Z, pos, stop):
+    """Move a diagonal Schur block up by adjacent orthogonal swaps.
+
+    Counterpart of `_schur_swap_down`: moves the block starting at row
+    `pos` up until it starts at row `stop`.  Returns (T, Z, success).
+    """
+    from scipy.linalg import lapack
+    while pos > stop:
+        prev = pos - 1
+        if prev > 0 and T[prev, prev - 1] != 0.0:
+            prev = pos - 2
+        Tn, Zn, info = lapack.dtrexc(T, Z, pos + 1, prev + 1, wantq=1)
+        if info != 0:
+            return T, Z, False
+        T, Z = Tn, Zn
+        pos = prev
+    return T, Z, True
+
+
+def _place_sequential(A, B, poles):
+    """Multi-input pole placement by Schur deflation (Varga, 1981).
+
+    Computes one real Schur form and then, for each desired eigenvalue
+    (or conjugate pair), moves a victim block to the trailing position
+    by orthogonal swaps (LAPACK dtrexc), applies a feedback that acts
+    only on the trailing 1x1 or 2x2 block, and parks the assigned block
+    at the top of the matrix.  The feedback changes only the trailing
+    columns of the Schur factor, so the form is preserved and no
+    re-decomposition is needed: O(n^3) overall, one Schur decomposition
+    total (cf. SLICOT routine SB01BD).  Handles repeated poles of any
+    multiplicity, unlike scipy.signal.place_poles.
+
+    Returns a tuple (K, err) with the gain matrix and the maximum
+    deviation of the achieved spectrum from the request; K is None if a
+    Schur reordering fails or a trailing block is unreachable (callers
+    should then fall back to other methods).  A large `err` with a
+    valid K indicates an ill-conditioned pole configuration (large
+    feedback gains make the closed-loop eigenvalues hypersensitive);
+    slycot's sb01bd behaves the same way and warns about violations of
+    its stability condition NORM(F) <= 100*NORM(A)/NORM(B).
+    """
+    n, nin = B.shape
+    T, Z = sp.linalg.schur(np.asarray(A, dtype=float), output='real')
     K = np.zeros((nin, n))
-    assigned = []
     tgroups = _conjugate_groups(poles)
+    ndone = 0     # rows [0, ndone) hold the already assigned blocks
 
     while tgroups:
-        Acl = A - B @ K
-        # Eigenvalues not yet assigned (multiset difference)
-        remaining = list(np.linalg.eigvals(Acl))
-        for a in assigned:
-            remaining.pop(int(np.argmin([abs(v - a) for v in remaining])))
-        rgroups = _conjugate_groups(remaining)
-
-        # Pick the next pole (or pair) and the nearest eigenvalue group
-        # of the same type; otherwise pair up real values to keep the
-        # set of eigenvalues being replaced self-conjugate
+        rblocks = _schur_active_blocks(T, ndone)
         tval, tsize = tgroups.pop(0)
         targets = _expand_group(tval, tsize)
-        cand = [i for i, (rv, rs) in enumerate(rgroups) if rs == tsize]
+
+        # Pick the victim block(s): nearest of the same type when
+        # available, otherwise pair real values with a complex pair to
+        # keep the set of eigenvalues being replaced self-conjugate
+        cand = [b for b in rblocks if b[1] == tsize]
         if cand:
-            i = min(cand, key=lambda i: abs(rgroups[i][0] - tval))
-            chosen = _expand_group(*rgroups[i])
+            victims = [min(cand, key=lambda b: abs(b[2] - tval))]
         elif tsize == 1:
             # Assign two real poles to a complex eigenvalue pair
             t2 = [j for j, (tv, ts) in enumerate(tgroups) if ts == 1]
-            pairs = [i for i, (rv, rs) in enumerate(rgroups) if rs == 2]
+            pairs = [b for b in rblocks if b[1] == 2]
             if not t2 or not pairs:
                 raise ControlArgument(
                     "cannot assign a real pole to the remaining "
                     "complex eigenvalues")
             targets += _expand_group(*tgroups.pop(t2[0]))
-            i = min(pairs, key=lambda i: abs(rgroups[i][0] - tval))
-            chosen = _expand_group(*rgroups[i])
+            victims = [min(pairs, key=lambda b: abs(b[2] - tval))]
         else:
             # Assign a complex pole pair to two real eigenvalues
-            reals = sorted(
-                [i for i, (rv, rs) in enumerate(rgroups) if rs == 1],
-                key=lambda i: abs(rgroups[i][0] - tval))
+            reals = sorted([b for b in rblocks if b[1] == 1],
+                           key=lambda b: abs(b[2] - tval))
             if len(reals) < 2:
                 raise ControlArgument(
                     "cannot assign a complex pole pair to the remaining "
                     "real eigenvalues")
-            chosen = [rgroups[i][0] for i in reals[:2]]
+            victims = reals[:2]
+        s = len(targets)
 
-        # Reorder the Schur form so the chosen eigenvalues come last
-        tol = np.sqrt(np.finfo(float).eps) * max(
-            1.0, np.linalg.norm(Acl, 2))
+        # Move the victim block(s) to the trailing position
+        if len(victims) == 1:
+            T, Z, ok = _schur_swap_down(T, Z, victims[0][0], n - s)
+            if not ok:
+                return None, np.inf
+        else:
+            # Two real victims: move the lower one to the bottom first
+            # (this does not change the position of the upper one)
+            p1, p2 = sorted(v[0] for v in victims)
+            T, Z, ok = _schur_swap_down(T, Z, p2, n - 1)
+            if not ok:
+                return None, np.inf
+            T, Z, ok = _schur_swap_down(T, Z, p1, n - 2)
+            if not ok:
+                return None, np.inf
 
-        def leading(re, im, chosen=chosen, tol=tol):
-            return all(abs(complex(re, im) - c) > tol for c in chosen)
-
-        T, Z, _ = sp.linalg.schur(Acl, output='real', sort=leading)
-
-        # Compute a feedback acting only on the trailing block; this
-        # leaves the leading (already assigned or untouched) eigenvalues
-        # unchanged
+        # Feedback acting only on the trailing block: in Schur
+        # coordinates only the trailing s columns of T change, so the
+        # real Schur form is preserved and the other eigenvalues are
+        # left untouched
         G = Z.T @ B
-        s = len(chosen)
         if s == 1:
             g = G[-1:, :]
             if not np.any(g):
-                raise ValueError(
-                    "system not reachable; pole placement invalid")
+                return None, np.inf   # trailing block not reachable
             k2 = np.linalg.pinv(g) * (T[-1, -1] - targets[0].real)
         else:
             T22 = T[-2:, -2:]
@@ -389,12 +536,42 @@ def _place_sequential(A, B, poles):
             else:
                 # Rank-one input on this block: reduce to single input
                 u, sv, vt = np.linalg.svd(G2)
+                if sv[0] == 0.0:
+                    return None, np.inf   # trailing block not reachable
                 b2 = u[:, :1] * sv[0]
                 k2 = vt[:1, :].T @ np.asarray(place_acker(T22, b2, targets))
         K = K + np.hstack([np.zeros((nin, n - s)), k2]) @ Z.T
-        assigned += targets
+        T[:, n - s:] -= G @ k2
 
-    return K
+        # Re-standardize the modified trailing block so T remains in
+        # real Schur canonical form for subsequent reorderings
+        if s == 2:
+            S2, W = sp.linalg.schur(T[-2:, -2:], output='real')
+            T[-2:, :] = W.T @ T[-2:, :]
+            T[:, -2:] = T[:, -2:] @ W
+            T[-2:, -2:] = S2
+            Z[:, -2:] = Z[:, -2:] @ W
+        else:
+            T[-1, -1] = targets[0].real
+
+        # Park the assigned block(s) at the top, out of the active range
+        if s == 2 and T[-1, -2] == 0.0:
+            # the trailing 2x2 split into two 1x1 blocks
+            T, Z, ok = _schur_swap_up(T, Z, n - 2, ndone)
+            if not ok:
+                return None, np.inf
+            T, Z, ok = _schur_swap_up(T, Z, n - 1, ndone + 1)
+        else:
+            T, Z, ok = _schur_swap_up(T, Z, n - s, ndone)
+        if not ok:
+            return None, np.inf
+        ndone += s
+
+    # Report the accuracy of the achieved spectrum with the gain
+    achieved = np.sort_complex(np.linalg.eigvals(A - B @ K))
+    expected = np.sort_complex(np.atleast_1d(
+        np.asarray(poles, dtype=complex)))
+    return K, np.max(np.abs(achieved - expected))
 
 
 def _place_varga_scipy(A, B, p, dtime=False, alpha=None):
@@ -457,16 +634,38 @@ def _place_varga_scipy(A, B, p, dtime=False, alpha=None):
     targets = _place_select_poles(
         placed_eigs, np.linalg.eigvals(A22))
 
-    # Place the eigenvalues of the assignable block
-    try:
-        K2 = sp.signal.place_poles(A22, B2, targets).gain_matrix
-    except ValueError:
-        # scipy.signal.place_poles refuses poles repeated more than
-        # rank(B) times; fall back to methods that can handle this
-        if nin == 1:
-            K2 = np.asarray(place_acker(A22, B2, targets))
-        else:
-            K2 = _place_sequential(A22, B2, targets)
+    # Place the eigenvalues of the assignable block.  The one-shot
+    # Sylvester-equation method is cheapest but fails when the targets
+    # are far outside the open-loop spectrum (X becomes singular); the
+    # Schur deflation handles those cases, plus repeated poles of any
+    # multiplicity, in O(n^3).  The iterative scipy.signal.place_poles,
+    # which becomes very slow for large blocks, is kept as a last
+    # resort only (with Ackermann for single-input repeated poles).
+    K2 = _place_sylvester(A22, B2, targets)
+    if K2 is None:
+        K2, err = _place_sequential(A22, B2, targets)
+        if K2 is not None \
+                and err > 1e-6 * max(1.0, np.max(np.abs(targets))):
+            # Best-effort result, like slycot's sb01bd, which warns
+            # about violations of its numerical stability condition
+            # NORM(F) <= 100*NORM(A)/NORM(B) and returns anyway
+            warnings.warn(
+                "pole placement achieved with reduced accuracy (max "
+                f"eigenvalue deviation {err:.2g}); the requested pole "
+                "configuration appears ill-conditioned for this system",
+                UserWarning, stacklevel=2)
+    if K2 is None:
+        try:
+            K2 = sp.signal.place_poles(A22, B2, targets).gain_matrix
+        except ValueError:
+            # scipy.signal.place_poles refuses poles repeated more than
+            # rank(B) times
+            if nin == 1:
+                K2 = np.asarray(place_acker(A22, B2, targets))
+            else:
+                raise ControlArgument(
+                    "could not place the requested poles; the system "
+                    "may be insufficiently reachable")
 
     # Map the feedback back to the original coordinates; the closed loop
     # A - B K is block triangular in Schur coordinates, with the kept

@@ -6,6 +6,7 @@ RMM, 30 Mar 2011 (based on TestStatefbk from v0.4a)
 import numpy as np
 import pytest
 import itertools
+import time
 import warnings
 from math import pi
 
@@ -415,6 +416,30 @@ class TestStatefbk:
         K = place_varga(A, B, P, dtime=True, alpha=alpha)
         P_placed = np.linalg.eigvals(A - B @ K)
         self.checkPlaced(P_expected, P_placed)
+
+    def testPlace_varga_scipy_large(self):
+        # Regression: the scipy path used to take minutes for n=100
+        # (iterative placement / per-pole re-Schur); the direct methods
+        # must handle a well-conditioned problem in seconds.  The
+        # targets are the open-loop eigenvalues shifted left, a
+        # well-conditioned assignment (arbitrary far-away targets make
+        # the gains huge and the problem ill-conditioned for any
+        # method, including slycot's sb01bd).
+        from control.statefbk import _place_varga_scipy
+        rng = np.random.default_rng(7)
+        n = 100
+        A = rng.standard_normal((n, n))
+        B = rng.standard_normal((n, 2))
+        P = np.linalg.eigvals(A) - 0.5
+        start = time.perf_counter()
+        K = _place_varga_scipy(A, B, P)
+        elapsed = time.perf_counter() - start
+        P_placed = np.linalg.eigvals(A - B @ np.asarray(K))
+        self.checkPlaced(P, P_placed)
+        # generous bound: the regression guarded against took minutes;
+        # parallel test runs and BLAS thread contention add noise on top
+        # of the ~10 ms the direct method needs
+        assert elapsed < 15.0, f"place_varga scipy path took {elapsed:.1f} s"
 
     def check_LQR(self, K, S, poles, Q, R):
         S_expected = np.sqrt(Q @ R)
