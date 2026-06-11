@@ -525,6 +525,40 @@ def margin(*args):
     return margin[0], margin[1], margin[3], margin[4]
 
 
+def _mu_ub_scipy(M):
+    """Upper bound on the structured singular value (mu) of M.
+
+    Computes the standard convex upper bound on mu for an uncertainty
+    structure consisting of 1x1 complex blocks (diagonal complex
+    uncertainty), i.e. the infimum over diagonal positive scalings D of
+    the largest singular value of D @ M @ inv(D).  This matches what
+    SLICOT routine AB13MD computes for this block structure (nblock =
+    [1]*n, itype = [2]*n).
+
+    Writing D = diag(exp(d_0), ..., exp(d_{n-1})), the largest singular
+    value of D @ M @ inv(D) is a convex function of d, invariant to a
+    common shift of all d_i, so we fix d_0 = 0 and minimize over the
+    remaining n - 1 variables with a derivative-free method (the
+    largest singular value need not be differentiable everywhere).
+    """
+    M = np.atleast_2d(M)
+    n = M.shape[0]
+    if n == 1:
+        return abs(M[0, 0])
+
+    def scaled_norm(d):
+        scl = np.exp(np.concatenate(([0.0], d)))
+        return np.linalg.norm((scl[:, None] / scl[None, :]) * M, 2)
+
+    d0 = np.zeros(n - 1)
+    res = sp.optimize.minimize(
+        scaled_norm, d0, method='Nelder-Mead',
+        options={'xatol': 1e-8, 'fatol': 1e-10, 'maxiter': 1000 * n})
+
+    # Guard against optimizer failure: never exceed the unscaled norm
+    return min(res.fun, scaled_norm(d0))
+
+
 def disk_margins(L, omega, skew=0.0, returnall=False):
     """Disk-based stability margins of loop transfer function.
 
@@ -574,11 +608,6 @@ def disk_margins(L, omega, skew=0.0, returnall=False):
     if statesp.ss(L).B.shape[1] != statesp.ss(L).C.shape[0]:
         raise ValueError("Loop gain must be square (n_inputs = n_outputs)")
 
-    # Need slycot if L is MIMO, for mu calculation
-    if not L.issiso() and ab13md == None:
-        raise ControlMIMONotImplemented(
-            "Need slycot to compute MIMO disk_margins")
-
     # Get dimensions of feedback system
     num_loops = statesp.ss(L).C.shape[0]
     I = statesp.ss([], [], [], np.eye(num_loops))
@@ -610,10 +639,14 @@ def disk_margins(L, omega, skew=0.0, returnall=False):
         else:
             # For the MIMO case, the norm on (S + (skew - I)/2)
             # assumes a single complex uncertainty block diagonal
-            # uncertainty structure. AB13MD provides an upper bound
-            # on this norm at the given frequency omega[ii].
-            DM[ii] = 1.0 / ab13md(ST_jw[ii], np.array(num_loops * [1]),
-                                  np.array(num_loops * [2]))[0]
+            # uncertainty structure. AB13MD (or, if slycot is not
+            # available, a scipy-based equivalent) provides an upper
+            # bound on this norm at the given frequency omega[ii].
+            if ab13md is None:
+                DM[ii] = 1.0 / _mu_ub_scipy(ST_jw[ii])
+            else:
+                DM[ii] = 1.0 / ab13md(ST_jw[ii], np.array(num_loops * [1]),
+                                      np.array(num_loops * [2]))[0]
 
         # Disk-based gain margin (dB) and phase margin (deg)
         with np.errstate(divide='ignore', invalid='ignore'):
