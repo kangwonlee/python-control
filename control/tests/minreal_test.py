@@ -18,7 +18,6 @@ def fixedseed(scope="class"):
     np.random.seed(5)
 
 
-@pytest.mark.slycot
 @pytest.mark.usefixtures("fixedseed")
 class TestMinreal:
     """Tests for the StateSpace class."""
@@ -35,16 +34,21 @@ class TestMinreal:
         np.testing.assert_array_almost_equal(n1, n2)
         np.testing.assert_array_almost_equal(d2, d2)
 
-    def testMinrealBrute(self):
+    # depending on the seed and minreal performance, a number of
+    # reductions is produced. If random gen or minreal change, this
+    # will be likely to fail. The expected number of reductions
+    # depends on the default tolerance of the method used.
+    @pytest.mark.parametrize("method, expected_nreductions", [
+        pytest.param('slycot', 2, marks=pytest.mark.slycot),
+        ('scipy', 2),
+        ])
+    def testMinrealBrute(self, method, expected_nreductions):
 
-        # depending on the seed and minreal performance, a number of
-        # reductions is produced. If random gen or minreal change, this
-        # will be likely to fail
         nreductions = 0
 
         for n, m, p in permutations(range(1,6), 3):
             s = rss(n, p, m)
-            sr = s.minreal()
+            sr = s.minreal(method=method)
             if s.nstates > sr.nstates:
                 nreductions += 1
             else:
@@ -81,7 +85,7 @@ class TestMinreal:
 
         # Make sure that the number of systems reduced is as expected
         # (Need to update this number if you change the seed at top of file)
-        assert nreductions == 2
+        assert nreductions == expected_nreductions
 
     def testMinrealSS(self):
         """Test a minreal model reduction"""
@@ -101,7 +105,7 @@ class TestMinreal:
         assert sysr.ninputs == sys.ninputs
         assert sysr.noutputs == sys.noutputs
         np.testing.assert_array_almost_equal(
-            eigvals(sysr.A), [-2.136154, -0.1638459])
+            np.sort(eigvals(sysr.A)), np.sort([-2.136154, -0.1638459]))
 
     def testMinrealtf(self):
         """Try the minreal function, and also test easy entry by creation

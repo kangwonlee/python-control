@@ -21,7 +21,6 @@ import pytest
 from control import rss, ss, ss2tf, tf, tf2ss
 from control.statefbk import ctrb, obsv
 from control.freqplot import bode
-from control.exception import ControlMIMONotImplemented
 
 
 # Set to True to print systems to the output.
@@ -46,13 +45,8 @@ class TestConvert:
 
     @pytest.mark.usefixtures("legacy_plot_signature")
     @pytest.mark.parametrize("states", range(1, maxStates))
-    # If slycot is not installed, just check SISO
-    @pytest.mark.parametrize("inputs",
-                             [1] + [pytest.param(i, marks=pytest.mark.slycot)
-                                    for i in range(2, 5)])
-    @pytest.mark.parametrize("outputs",
-                             [1] + [pytest.param(i, marks=pytest.mark.slycot)
-                                    for i in range(2, 5)])
+    @pytest.mark.parametrize("inputs", range(1, 5))
+    @pytest.mark.parametrize("outputs", range(1, 5))
     def testConvert(self, fixedseed, states, inputs, outputs):
         """Test state space to transfer function conversion.
 
@@ -150,10 +144,7 @@ class TestConvert:
                     ssorig_imag, tfxfrm_imag, decimal=5)
 
 
-    @pytest.mark.parametrize('have_slycot',
-                             [pytest.param(True, marks=pytest.mark.slycot),
-                              pytest.param(False, marks=pytest.mark.noslycot)])
-    def testConvertMIMO(self, have_slycot):
+    def testConvertMIMO(self):
         """Test state space to transfer function conversion.
 
         Do a MIMO conversion and make sure that it is processed
@@ -170,14 +161,10 @@ class TestConvert:
                     [1, 48.78, 0, 0],
                     [0.008, 1.39, 48.78]]])
 
-        # Convert to state space and look for an error
-        if not have_slycot:
-            with pytest.raises(ControlMIMONotImplemented):
-                tf2ss(tsys)
-        else:
-            ssys = tf2ss(tsys)
-            assert ssys.B.shape[1] == 3
-            assert ssys.C.shape[0] == 1
+        # Convert to state space and check the size of the result
+        ssys = tf2ss(tsys)
+        assert ssys.B.shape[1] == 3
+        assert ssys.C.shape[0] == 1
 
     def testTf2ssStaticSiso(self):
         """Regression: tf2ss for SISO static gain"""
@@ -219,7 +206,6 @@ class TestConvert:
         np.testing.assert_allclose(numref,
                                    np.array(gtf.num) / np.array(gtf.den))
 
-    @pytest.mark.slycot
     def testTf2SsDuplicatePoles(self):
         """Tests for 'too few poles for MIMO tf gh-111'"""
         num = [[[1], [0]],
@@ -230,7 +216,6 @@ class TestConvert:
         s = ss(g)
         np.testing.assert_allclose(g.poles(), s.poles())
 
-    @pytest.mark.slycot
     def test_tf2ss_robustness(self):
         """Unit test to make sure that tf2ss is working correctly. gh-240"""
         num =  [ [[0], [1]],           [[1],   [0]] ]

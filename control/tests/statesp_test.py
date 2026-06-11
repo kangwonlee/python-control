@@ -229,7 +229,6 @@ class TestStateSpace:
         sys = _convert_to_statespace(TransferFunction([1], [1, 2, 1]))
         np.testing.assert_array_equal(sys.zeros(), np.array([]))
 
-    @pytest.mark.slycot
     def test_zero_siso(self, sys222):
         """Evaluate the zeros of a SISO system."""
         # extract only first input / first output system of sys222. This system is denoted sys111
@@ -259,7 +258,6 @@ class TestStateSpace:
         true_z = np.sort([-10.568501,   3.368501])
         np.testing.assert_array_almost_equal(z, true_z)
 
-    @pytest.mark.slycot
     def test_zero_mimo_sys623_non_square(self, sys623):
         """Evaluate the zeros of a non square MIMO system."""
 
@@ -556,7 +554,6 @@ class TestStateSpace:
             ss2tf(result).minreal(),
         )
 
-    @pytest.mark.slycot
     @pytest.mark.parametrize("power", [0, 1, 3, -3])
     @pytest.mark.parametrize("sysname", ["sys222", "sys322"])
     def test_pow(self, request, sysname, power):
@@ -575,7 +572,6 @@ class TestStateSpace:
         np.testing.assert_allclose(expected.C, result.C)
         np.testing.assert_allclose(expected.D, result.D)
 
-    @pytest.mark.slycot
     @pytest.mark.parametrize("order", ["left", "right"])
     @pytest.mark.parametrize("sysname", ["sys121", "sys222", "sys322"])
     def test_pow_inv(self, request, sysname, order):
@@ -719,7 +715,6 @@ class TestStateSpace:
             mag, phase, omega = sys.freqresp(true_omega)
             np.testing.assert_almost_equal(mag, true_mag)
 
-    @pytest.mark.slycot
     def test_minreal(self):
         """Test a minreal model reduction."""
         # A = [-2, 0.5, 0; 0.5, -0.3, 0; 0, 0, -0.1]
@@ -738,7 +733,7 @@ class TestStateSpace:
         assert sysr.ninputs == sys.ninputs
         assert sysr.noutputs == sys.noutputs
         np.testing.assert_array_almost_equal(
-            eigvals(sysr.A), [-2.136154, -0.1638459])
+            np.sort(eigvals(sysr.A)), np.sort([-2.136154, -0.1638459]))
 
     def test_append_ss(self):
         """Test appending two state-space systems."""
@@ -1514,7 +1509,6 @@ class TestLinfnorm:
         name, systype, sysargs, dt, refgpeak, reffpeak = request.param
         return ct.c2d(systype(*sysargs), dt), refgpeak, reffpeak
 
-    @pytest.mark.slycot
     @pytest.mark.usefixtures('ignore_future_warning')
     def test_linfnorm_ct_siso(self, ct_siso):
         sys, refgpeak, reffpeak = ct_siso
@@ -1522,7 +1516,6 @@ class TestLinfnorm:
         np.testing.assert_allclose(gpeak, refgpeak)
         np.testing.assert_allclose(fpeak, reffpeak)
 
-    @pytest.mark.slycot
     @pytest.mark.usefixtures('ignore_future_warning')
     def test_linfnorm_dt_siso(self, dt_siso):
         sys, refgpeak, reffpeak = dt_siso
@@ -1531,7 +1524,6 @@ class TestLinfnorm:
         np.testing.assert_allclose(gpeak, refgpeak)
         np.testing.assert_allclose(fpeak, reffpeak)
 
-    @pytest.mark.slycot
     @pytest.mark.usefixtures('ignore_future_warning')
     def test_linfnorm_ct_mimo(self, ct_siso):
         siso, refgpeak, reffpeak = ct_siso
@@ -1602,19 +1594,12 @@ def test_tf2ss_unstable(method):
     np.testing.assert_allclose(tf_poles, ss_poles, rtol=1e-4)
 
 
-@pytest.mark.parametrize('have_slycot',
-                         [pytest.param(True, marks=pytest.mark.slycot),
-                          pytest.param(False, marks=pytest.mark.noslycot)])
-def test_tf2ss_mimo(have_slycot):
+def test_tf2ss_mimo():
     sys_tf = ct.tf([[[1], [1, 1, 1]]], [[[1, 1, 1], [1, 2, 1]]])
 
-    if have_slycot:
-        sys_ss = ct.ss(sys_tf)
-        np.testing.assert_allclose(
-            np.sort(sys_tf.poles()), np.sort(sys_ss.poles()))
-    else:
-        with pytest.raises(ct.ControlMIMONotImplemented):
-            sys_ss = ct.ss(sys_tf)
+    sys_ss = ct.ss(sys_tf)
+    np.testing.assert_allclose(
+        np.sort(sys_tf.poles()), np.sort(sys_ss.poles()))
 
 def test_convenience_aliases():
     sys = ct.StateSpace(1, 1, 1, 1)

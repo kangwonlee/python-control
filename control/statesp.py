@@ -14,6 +14,7 @@ represent linear systems in state space.
 
 import math
 import sys
+import warnings
 from collections.abc import Iterable
 from warnings import warn
 
@@ -965,25 +966,29 @@ class StateSpace(NonlinearIOSystem, LTI):
                                          out[9][0:nu, 0:nu]).astype(complex)
 
         except ImportError:  # Slycot unavailable. Fall back to SciPy.
-            if self.C.shape[0] != self.D.shape[1]:
-                raise NotImplementedError(
-                    "StateSpace.zero only supports systems with the same "
-                    "number of inputs as outputs.")
-
-            # This implements the QZ algorithm for finding transmission zeros
-            # from
+            # Compress the system pencil to a regular pencil whose
+            # generalized eigenvalues are the invariant zeros (see
+            # _compress_system_pencil; cf. SLICOT routine AB08ND), then
+            # use the QZ algorithm for finding the transmission zeros from
             # https://dspace.mit.edu/bitstream/handle/1721.1/841/P-0802-06587335.pdf.
-            # The QZ algorithm solves the generalized eigenvalue problem: given
-            # `L = [A, B; C, D]` and `M = [I_nxn 0]`, find all finite lambda
-            # for which there exist nontrivial solutions of the equation
-            # `Lz - lamba Mz`.
-            #
+            # The QZ algorithm solves the generalized eigenvalue problem:
+            # given `L = [A, B; C, D]` and `M = [I_nxn 0]`, find all finite
+            # lambda for which there exist nontrivial solutions of the
+            # equation `Lz - lambda Mz`.
+            A, B, C, D = _compress_system_pencil(
+                self.A, self.B, self.C, self.D)
+
+            if 0 in (A.shape[0], B.shape[1], C.shape[0]):
+                # no remaining output (or input) constraints: no zeros
+                return np.array([], dtype=complex)
+
             # The generalized eigenvalue problem is only solvable if its
-            # arguments are square matrices.
-            L = concatenate((concatenate((self.A, self.B), axis=1),
-                             concatenate((self.C, self.D), axis=1)), axis=0)
-            M = pad(eye(self.A.shape[0]), ((0, self.C.shape[0]),
-                                           (0, self.B.shape[1])), "constant")
+            # arguments are square matrices; the compressed pencil is
+            # square and regular
+            L = concatenate((concatenate((A, B), axis=1),
+                             concatenate((C, D), axis=1)), axis=0)
+            M = pad(eye(A.shape[0]), ((0, C.shape[0]),
+                                      (0, B.shape[1])), "constant")
             return np.array([x for x in sp.linalg.eigvals(L, M,
                                                           overwrite_a=True)
                              if not isinf(x)], dtype=complex)
@@ -1160,7 +1165,7 @@ class StateSpace(NonlinearIOSystem, LTI):
         ])
         return StateSpace(Ares, Bres, Cres, Dres, dt)
 
-    def minreal(self, tol=0.0):
+    def minreal(self, tol=0.0, method=None):
         """Remove unobservable and uncontrollable states.
 
         Calculate a minimal realization for a state space system,
@@ -1171,11 +1176,22 @@ class StateSpace(NonlinearIOSystem, LTI):
         tol : float
             Tolerance for determining whether states are unobservable
             or uncontrollable.
+        method : str, optional
+            Set the method used for computing the result.  Current
+            methods are 'slycot' and 'scipy'.  If set to None (default),
+            try 'slycot' first and then 'scipy'.
 
         """
+        # Imported here to avoid circular import (mateqn imports statesp)
+        from .mateqn import _slycot_or_scipy
+        method = _slycot_or_scipy(method)
+
         if self.nstates:
-            try:
-                from slycot import tb01pd
+            if method == 'slycot':
+                try:
+                    from slycot import tb01pd
+                except ImportError:
+                    raise TypeError("minreal requires slycot tb01pd")
                 B = empty((self.nstates, max(self.ninputs, self.noutputs)))
                 B[:, :self.ninputs] = self.B
                 C = empty((max(self.noutputs, self.ninputs), self.nstates))
@@ -1184,8 +1200,9 @@ class StateSpace(NonlinearIOSystem, LTI):
                                      self.A, B, C, tol=tol)
                 return StateSpace(A[:nr, :nr], B[:nr, :self.ninputs],
                                   C[:self.noutputs, :nr], self.D, self.dt)
-            except ImportError:
-                raise TypeError("minreal requires slycot tb01pd")
+            else:
+                A, B, C = _minreal_scipy(self.A, self.B, self.C, tol)
+                return StateSpace(A, B, C, self.D, self.dt)
         else:
             return StateSpace(self)
 
@@ -1977,7 +1994,7 @@ def ssdata(sys):
 
 
 # TODO: combine with sysnorm?
-def linfnorm(sys, tol=1e-10):
+def linfnorm(sys, tol=1e-10, method=None):
     """L-infinity norm of a linear system.
 
     Parameters
@@ -1986,6 +2003,10 @@ def linfnorm(sys, tol=1e-10):
       System to evaluate L-infinity norm of.
     tol : real scalar
       Tolerance on norm estimate.
+    method : str, optional
+      Set the method used for computing the result.  Current methods are
+      'slycot' and 'scipy'.  If set to None (default), try 'slycot' first
+      and then 'scipy'.
 
     Returns
     -------
@@ -2006,8 +2027,9 @@ def linfnorm(sys, tol=1e-10):
     imaginary axis.
 
     """
-    if ab13dd is None:
-        raise ControlSlycot("Can't find slycot module ab13dd")
+    # Imported here to avoid circular import (mateqn imports statesp)
+    from .mateqn import _slycot_or_scipy
+    method = _slycot_or_scipy(method)
 
     a, b, c, d = ssdata(_convert_to_statespace(sys))
     e = np.eye(a.shape[0])
@@ -2025,14 +2047,169 @@ def linfnorm(sys, tol=1e-10):
         return gpeak, fpeak
 
     dico = 'C' if sys.isctime() else 'D'
-    jobe = 'I'
-    equil = 'S'
-    jobd = 'Z' if all(0 == d.flat) else 'D'
 
-    gpeak, fpeak = ab13dd(dico, jobe, equil, jobd, n, m, p, a, e, b, c, d, tol)
+    if method == 'slycot':
+        if ab13dd is None:
+            raise ControlSlycot("Can't find slycot module ab13dd")
+
+        jobe = 'I'
+        equil = 'S'
+        jobd = 'Z' if all(0 == d.flat) else 'D'
+
+        gpeak, fpeak = ab13dd(
+            dico, jobe, equil, jobd, n, m, p, a, e, b, c, d, tol)
+    else:
+        gpeak, fpeak = _linfnorm_scipy(a, b, c, d, tol, dico)
 
     if dico=='D':
         fpeak /= sys.dt
+
+    return gpeak, fpeak
+
+
+def _linfnorm_scipy(A, B, C, D, tol, dico):
+    """Compute the L-infinity norm of (A, B, C, D) without Slycot.
+
+    Implements the Bruinsma-Steinbuch two-step algorithm (the method used
+    by SLICOT routine AB13DD):
+
+        Bruinsma, N.A. and Steinbuch, M., "A fast algorithm to compute the
+        H-infinity-norm of a transfer function matrix", Systems & Control
+        Letters, vol. 14, pp. 287-293, 1990.
+
+    For discrete-time systems (``dico='D'``) the system is mapped to
+    continuous time with an inverse bilinear transformation and the
+    returned peak frequency is the normalized frequency (angle on the unit
+    circle); the caller is responsible for scaling by the sample time.
+
+    Returns
+    -------
+    gpeak : non-negative scalar
+      L-infinity norm (np.inf if there are poles on the boundary of the
+      stability domain)
+    fpeak : non-negative scalar
+      frequency (in rad/s for continuous-time systems; as an angle on the
+      unit circle for discrete-time systems) at which gpeak is attained
+    """
+    eps = np.finfo(float).eps
+    poles = eigvals(A)
+
+    if dico == 'D':
+        # Poles on (or numerically at) the unit circle: infinite norm
+        if any(abs(abs(poles) - 1.) <= 100 * eps * np.maximum(abs(poles), 1.)):
+            onuc = poles[np.argmin(abs(abs(poles) - 1.))]
+            return np.inf, abs(np.angle(onuc))
+        if any(abs(poles + 1.) <= 100 * eps):
+            raise ValueError(
+                "L-infinity norm computation not supported for "
+                "discrete-time systems with a pole at z = -1")
+        # Inverse bilinear (Tustin) transformation to continuous time,
+        # z = (2 + s)/(2 - s); same formulas as in control/sysnorm.py.
+        # The frequency mapping is w_c = 2*tan(theta/2), with theta the
+        # angle on the unit circle.
+        Ad, Bd, Cd, Dd = A, B, C, D
+        In = np.eye(Ad.shape[0])
+        Adinv = np.linalg.inv(Ad + In)
+        A = 2 * (Ad - In) @ Adinv
+        B = 2 * Adinv @ Bd
+        C = 2 * Cd @ Adinv
+        D = Dd - Cd @ Adinv @ Bd
+        gpeak, wpeak = _linfnorm_scipy(A, B, C, D, tol, 'C')
+        if np.isinf(wpeak):
+            return gpeak, np.pi
+        return gpeak, 2 * np.arctan(wpeak / 2)
+
+    n = A.shape[0]
+    m = B.shape[1]
+    p = C.shape[0]
+
+    # Poles on (or numerically at) the imaginary axis: infinite norm
+    if any(abs(poles.real) <= 100 * eps * np.maximum(abs(poles), 1.)):
+        onax = poles[np.argmin(abs(poles.real))]
+        return np.inf, abs(onax.imag)
+
+    def maxsv(w):
+        """Largest singular value of G(jw)."""
+        return scipy.linalg.svdvals(
+            C @ np.linalg.solve(1j * w * np.eye(n) - A, B) + D)[0]
+
+    # Initial lower bound: evaluate the gain at zero frequency, at
+    # frequencies suggested by the system poles, and at infinity (D)
+    candidates = [0.]
+    for pole in poles:
+        candidates.append(abs(pole))
+        if pole.imag != 0:
+            candidates.append(abs(pole.imag))
+    gains = [maxsv(w) for w in candidates]
+    kmax = int(np.argmax(gains))
+    gamma_lb, fpeak = gains[kmax], candidates[kmax]
+    dgain = scipy.linalg.svdvals(D)[0] if p and m else 0.
+    if dgain > gamma_lb:
+        gamma_lb, fpeak = dgain, np.inf
+
+    if gamma_lb == 0.:
+        # zero transfer function (B, C or D structurally zero)
+        return 0., 0.
+
+    # Bruinsma-Steinbuch iteration: test gamma against the singular
+    # values of G on the imaginary axis using the Hamiltonian matrix
+    # H(gamma); purely imaginary eigenvalues of H(gamma) are the
+    # frequencies at which some singular value of G equals gamma.
+    Im_ = np.eye(m)
+    Ip_ = np.eye(p)
+    for _ in range(50):
+        gamma = (1 + 2 * tol) * gamma_lb
+        R = D.T @ D - gamma**2 * Im_
+        S = D @ D.T - gamma**2 * Ip_
+        M11 = A - B @ np.linalg.solve(R, D.T @ C)
+        H = np.block(
+            [[M11, -gamma * B @ np.linalg.solve(R, B.T)],
+             [gamma * C.T @ np.linalg.solve(S, C), -M11.T]])
+        ev = eigvals(H)
+        # purely imaginary eigenvalues (relative test on the real part)
+        ws = np.sort(ev.imag[(abs(ev.real) <= np.sqrt(eps) * abs(ev)) &
+                             (ev.imag > 0)])
+        if ws.size == 0:
+            gamma_ub = gamma
+            break
+        if ws.size == 1:
+            # single crossing; bracket it from both sides
+            mids = np.array([ws[0] / 2, ws[0], 2 * ws[0]])
+        else:
+            # geometric means of consecutive crossing frequencies
+            mids = np.sqrt(ws[:-1] * ws[1:])
+        gains = [maxsv(w) for w in mids]
+        kmax = int(np.argmax(gains))
+        if gains[kmax] <= gamma_lb:
+            # no progress (can happen with nearly multiple crossings);
+            # treat current gamma as the upper bound
+            gamma_ub = gamma
+            break
+        gamma_lb, fpeak = gains[kmax], mids[kmax]
+    else:
+        gamma_ub = (1 + 2 * tol) * gamma_lb
+
+    gpeak = np.sqrt(gamma_lb * gamma_ub)
+
+    # Polish the peak frequency with a local parabolic-vertex refinement
+    # (the iteration above locates gpeak much more accurately than fpeak,
+    # since the gain curve is flat near its maximum)
+    if np.isfinite(fpeak) and fpeak > 0:
+        w0, g0 = fpeak, gamma_lb
+        for h in (1e-4, 1e-6):
+            hw = h * w0
+            gm, gp = maxsv(w0 - hw), maxsv(w0 + hw)
+            curv = gp - 2 * g0 + gm
+            if curv < 0:
+                # vertex of the parabola through the three samples,
+                # restricted to the sampled bracket
+                delta = 0.5 * (gm - gp) / curv * hw
+                delta = min(max(delta, -hw), hw)
+                gnew = maxsv(w0 + delta)
+                if gnew >= g0:
+                    w0, g0 = w0 + delta, gnew
+        fpeak = w0
+        gpeak = max(gpeak, g0)
 
     return gpeak, fpeak
 
@@ -2369,6 +2546,148 @@ def _f2s(f):
     return s
 
 
+def _compress_output_pencil(A, B, C, D, thresh):
+    """Output-side compression of the system pencil (cf. SLICOT AB08NX).
+
+    Repeatedly eliminates output equations whose feedthrough rows are rank
+    deficient, reducing the state dimension, until the feedthrough matrix
+    of the remaining pencil has full row rank.  The finite invariant zeros
+    of [A - s I, B; C, D] are preserved (Emami-Naeini & Van Dooren,
+    "Computation of zeros of linear multivariable systems", Automatica,
+    vol. 18, pp. 415-430, 1982).
+    """
+    while True:
+        n = A.shape[0]
+        p, m = C.shape[0], B.shape[1]
+        if p == 0 or n == 0:
+            return A, B, C, D
+        # 1. row-compress the feedthrough matrix D
+        if m > 0:
+            U, s, _ = np.linalg.svd(D)
+            rho = int(np.count_nonzero(s > thresh))
+            C = U.T @ C
+            D = U.T @ D
+        else:
+            rho = 0
+        if rho == p:
+            return A, B, C, D
+        Cbar = C[rho:, :]       # output equations with (numerically) zero D
+        if np.linalg.norm(Cbar) <= thresh:
+            # negligible rows: drop them
+            return A, B, C[:rho, :], D[:rho, :]
+        # 2. column-compress Cbar: state coordinates x = V @ [x1; x2] with
+        # Cbar @ V = [0, E], E full column rank tau; at a zero, E x2 = 0
+        # forces x2 = 0
+        _, s2, Vt2 = np.linalg.svd(Cbar)
+        tau = int(np.count_nonzero(s2 > thresh))
+        V = Vt2.T
+        V = np.hstack([V[:, tau:], V[:, :tau]])     # null space first
+        A = V.T @ A @ V
+        B = V.T @ B
+        C = C @ V
+        # With x2 = 0, the last tau state equations become static
+        # constraints A21 x1 + B2 u = 0, i.e. new output equations
+        nn = n - tau
+        C = np.vstack([C[:rho, :nn], A[nn:, :nn]])
+        D = np.vstack([D[:rho, :], B[nn:, :]])
+        A = A[:nn, :nn]
+        B = B[:nn, :]
+
+
+def _compress_system_pencil(A, B, C, D, tol=0.0):
+    """Compress the system pencil [A - s I, B; C, D] to a regular pencil.
+
+    Applies the output-side compression of _compress_output_pencil to the
+    system and then to its dual (input-side compression), as in SLICOT
+    routine AB08ND.  The returned (A, B, C, D) form a square, regular
+    pencil whose generalized eigenvalues are the finite invariant zeros of
+    the original system, or a pencil with no remaining inputs or outputs
+    if the system has no finite invariant zeros.
+    """
+    A = np.array(A, dtype=float)
+    B = np.array(B, dtype=float)
+    C = np.array(C, dtype=float)
+    D = np.array(D, dtype=float)
+    n = A.shape[0]
+    p, m = C.shape[0], B.shape[1]
+    if tol > 0:
+        thresh = tol
+    else:
+        normP = np.linalg.norm(
+            np.block([[A, B], [C, D]]), ord='fro')
+        thresh = max(n + p, n + m) * np.finfo(float).eps * max(normP, 1.)
+    # output-side compression: D gets full row rank
+    A, B, C, D = _compress_output_pencil(A, B, C, D, thresh)
+    # input-side compression: apply the same algorithm to the dual system
+    At, Bt, Ct, Dt = _compress_output_pencil(A.T, C.T, B.T, D.T, thresh)
+    return At.T, Ct.T, Bt.T, Dt.T
+
+
+def _staircase_controllable(A, B, C, tol=0.0):
+    """Reduce (A, B, C) to its controllable part (staircase algorithm).
+
+    SVD-based controllability staircase (Kalman) reduction, equivalent to
+    the algorithm of SLICOT routine TB01UD (used by TB01PD): orthogonal
+    similarity transformations are applied to (A, B, C) so that the
+    uncontrollable part of the system is deflated; the leading (controllable)
+    subsystem is returned.
+
+    Rank decisions follow TB01UD/MB03OY: if `tol` <= 0, the default
+    tolerance ``n * n * eps`` is used as a bound on the reciprocal
+    condition number; singular values are compared against
+    ``rcond * max(svlmax, sigma_max)``, where `svlmax` is the Frobenius
+    norm of B (first step) or A (subsequent steps).
+
+    Returns the reduced matrices (Ar, Br, Cr).
+    """
+    A = np.array(A, dtype=float)
+    B = np.array(B, dtype=float)
+    C = np.array(C, dtype=float)
+    n = A.shape[0]
+    if n == 0:
+        return A, B, C
+
+    rcond = tol if tol > 0. else n * n * np.finfo(float).eps
+    svlmax = np.linalg.norm(B, ord='fro')
+    anorm = np.linalg.norm(A, ord='fro')
+
+    ncont = 0           # number of controllable states found so far
+    prev = 0            # start of the most recent staircase block
+    W = B               # block whose rank determines the next stair
+    while ncont < n:
+        U, s, _ = np.linalg.svd(W)
+        smax = s[0] if s.size else 0.
+        rank = int(np.count_nonzero(s > rcond * max(svlmax, smax)))
+        if rank == 0:
+            break
+        # Apply the orthogonal transformation to the trailing states
+        A[ncont:, :] = U.T @ A[ncont:, :]
+        A[:, ncont:] = A[:, ncont:] @ U
+        B[ncont:, :] = U.T @ B[ncont:, :]
+        C[:, ncont:] = C[:, ncont:] @ U
+        prev, ncont = ncont, ncont + rank
+        # Next stair: coupling from the new block into the remaining states
+        W = A[ncont:, prev:ncont]
+        svlmax = anorm
+    return A[:ncont, :ncont], B[:ncont, :], C[:, :ncont]
+
+
+def _minreal_scipy(A, B, C, tol=0.0):
+    """Compute a minimal realization of (A, B, C) without Slycot.
+
+    Removes the uncontrollable part of (A, B, C) using a controllability
+    staircase reduction and then removes the unobservable part by applying
+    the same algorithm to the dual system (A.T, C.T, B.T), as in SLICOT
+    routine TB01PD.  Returns the reduced matrices (Ar, Br, Cr); the
+    feedthrough matrix D is not affected by minimal realization.
+    """
+    # Remove the uncontrollable subspace
+    A, B, C = _staircase_controllable(A, B, C, tol)
+    # Remove the unobservable subspace (controllability of the dual system)
+    At, Bt, Ct = _staircase_controllable(A.T, C.T, B.T, tol)
+    return At.T, Ct.T, Bt.T
+
+
 def _convert_to_statespace(sys, use_prefix_suffix=False, method=None):
     """Convert a system to state space form (if needed).
 
@@ -2416,7 +2735,7 @@ def _convert_to_statespace(sys, use_prefix_suffix=False, method=None):
                 ssout[3][:sys.noutputs, :states], ssout[4], sys.dt)
 
         elif method in [None, 'scipy']:
-            # SciPy tf->ss can't handle MIMO, but SISO is OK
+            # SciPy tf->ss can't handle MIMO directly, but SISO is OK
             maxn = max(max(len(n) for n in nrow)
                        for nrow in sys.num)
             maxd = max(max(len(d) for d in drow)
@@ -2427,13 +2746,54 @@ def _convert_to_statespace(sys, use_prefix_suffix=False, method=None):
                                               range(sys.ninputs)):
                     D[i, j] = sys.num_array[i, j][0] / sys.den_array[i, j][0]
                 newsys = StateSpace([], [], [], D, sys.dt)
-            else:
-                if not issiso(sys):
-                    raise ControlMIMONotImplemented(
-                        "MIMO system conversion not supported without Slycot")
-
+            elif issiso(sys):
                 A, B, C, D = \
                     sp.signal.tf2ss(squeeze(sys.num), squeeze(sys.den))
+                newsys = StateSpace(A, B, C, D, sys.dt)
+            else:
+                # MIMO transfer function -> state space conversion, scipy
+                # version.  Mirrors the approach of SLICOT routine TD04AD:
+                # for each input (column) j, put the transfer functions of
+                # all outputs over the common denominator
+                #     d_j = prod_i den[i][j],
+                # with the matching numerators
+                #     n_ij = num[i][j] * prod_{k != i} den[k][j],
+                # and convert the single-input, multi-output column system
+                # with scipy.signal.tf2ss (which accepts a 2-D numerator).
+                # The column systems are stacked block-diagonally (column j
+                # is driven only by input j) and the non-minimal states
+                # introduced by the denominator products are then removed
+                # with a staircase minimal realization (cf. TB01PD).
+                p, m = sys.noutputs, sys.ninputs
+                Alist, Blist, Clist, Dlist = [], [], [], []
+                for j in range(m):
+                    denj = np.asarray([1.])
+                    for i in range(p):
+                        denj = np.polymul(denj, sys.den_array[i, j])
+                    numj = np.zeros((p, len(denj)))
+                    for i in range(p):
+                        nij = np.asarray(sys.num_array[i, j])
+                        for k in range(p):
+                            if k != i:
+                                nij = np.polymul(nij, sys.den_array[k, j])
+                        numj[i, len(denj) - len(nij):] = nij
+                    with warnings.catch_warnings():
+                        # strictly proper entries give padded numerators
+                        warnings.simplefilter(
+                            "ignore", sp.signal.BadCoefficients)
+                        Aj, Bj, Cj, Dj = sp.signal.tf2ss(numj, denj)
+                    Alist.append(Aj)
+                    Blist.append(Bj)
+                    Clist.append(Cj)
+                    Dlist.append(Dj)
+                A = sp.linalg.block_diag(*Alist)
+                B = sp.linalg.block_diag(*Blist)
+                C = np.hstack(Clist)
+                D = np.hstack(Dlist)
+                # Strip the non-minimal (uncontrollable/unobservable) states
+                Ar, Br, Cr = _minreal_scipy(A, B, C)
+                if Ar.shape[0] < A.shape[0]:
+                    A, B, C = Ar, Br, Cr
                 newsys = StateSpace(A, B, C, D, sys.dt)
         else:
             raise ValueError(f"unknown {method=}")
