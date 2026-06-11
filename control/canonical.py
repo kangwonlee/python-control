@@ -10,7 +10,7 @@ from numpy import poly, transpose, zeros_like
 from numpy.linalg import matrix_rank, solve
 from scipy.linalg import schur
 
-from .exception import ControlNotImplemented, ControlSlycot
+from .exception import ControlNotImplemented
 from .iosys import issiso
 from .statefbk import ctrb, obsv
 from .statesp import StateSpace, _convert_to_statespace
@@ -299,6 +299,264 @@ def _bdschur_defective(blksizes, eigvals):
     return False
 
 
+def _schur_eigvals_quasi_triangular(a):
+    """Eigenvalues of a real Schur (quasi-triangular) matrix.
+
+    Equivalent of SLICOT MB03QX, assuming the standardized real Schur
+    form produced by LAPACK (2x2 blocks have equal diagonal elements
+    and opposite-sign off-diagonal products), as the eigenvalue update
+    in SLICOT MB03RX does.
+
+    Parameters
+    ----------
+    a : (N, N) real ndarray
+        Matrix in real Schur canonical form.
+
+    Returns
+    -------
+    wr, wi : (N,) real ndarrays
+        Real and imaginary parts of the eigenvalues of `a`.
+    """
+    n = a.shape[0]
+    wr = np.empty(n)
+    wi = np.empty(n)
+    l = 0
+    while l < n:
+        if l + 1 < n and a[l + 1, l] != 0.0:
+            # standardized 2x2 block: equal diagonal entries and
+            # a[l, l+1] * a[l+1, l] < 0
+            wr[l] = a[l, l]
+            wr[l + 1] = wr[l]
+            wi[l] = np.sqrt(abs(a[l, l + 1])) * np.sqrt(abs(a[l + 1, l]))
+            wi[l + 1] = -wi[l]
+            l += 2
+        else:
+            wr[l] = a[l, l]
+            wi[l] = 0.0
+            l += 1
+    return wr, wi
+
+
+def _sylvester_bounded(a, b, c, pmax):
+    """Solve -a @ p + p @ b = c with a bound on the solution elements.
+
+    Equivalent of SLICOT MB03RY: a Bartels--Stewart block
+    back-substitution for the Sylvester equation -a p + p b = c, where
+    `a` and `b` are in real Schur form, which is aborted as soon as an
+    elementary (1x1, 1x2, 2x1 or 2x2) submatrix of the solution has
+    infinity norm greater than `pmax`, or the corresponding elementary
+    equation is (numerically) singular.
+
+    Parameters
+    ----------
+    a : (M, M) real ndarray
+        Real Schur form matrix.
+    b : (N, N) real ndarray
+        Real Schur form matrix.
+    c : (M, N) real ndarray
+        Right-hand side.
+    pmax : float
+        Upper bound on the infinity norm of elementary submatrices of
+        the solution.
+
+    Returns
+    -------
+    success : bool
+        True if a solution bounded by `pmax` was found.
+    p : (M, N) real ndarray or None
+        The solution, if `success` is True; None otherwise.
+    """
+    m = a.shape[0]
+    n = b.shape[0]
+    c = np.array(c, dtype=float)
+    l = 0
+    while l < n:
+        # column block (order dl) of b at position l
+        dl = 2 if (l + 1 < n and b[l + 1, l] != 0.0) else 1
+        if l > 0:
+            # update column block of c for already-computed solution
+            c[:, l:l + dl] -= c[:, :l] @ b[:l, l:l + dl]
+        kk = m - 1
+        while kk >= 0:
+            # row block (order dk) of a ending at position kk
+            dk = 2 if (kk > 0 and a[kk, kk - 1] != 0.0) else 1
+            k = kk + 1 - dk
+            if kk < m - 1:
+                # update elementary submatrix of c
+                c[k:kk + 1, l:l + dl] += \
+                    a[k:kk + 1, kk + 1:] @ c[kk + 1:, l:l + dl]
+            # solve a_kk p_kl - p_kl b_ll = c_kl (cf. LAPACK dlasy2
+            # with isgn = -1) via the small Kronecker-product system
+            sysmat = np.kron(np.eye(dl), a[k:kk + 1, k:kk + 1]) \
+                - np.kron(b[l:l + dl, l:l + dl].T, np.eye(dk))
+            try:
+                pvec = np.linalg.solve(
+                    sysmat, c[k:kk + 1, l:l + dl].flatten(order='F'))
+            except np.linalg.LinAlgError:
+                return False, None
+            pblk = pvec.reshape((dk, dl), order='F')
+            if not np.all(np.isfinite(pblk)) \
+                    or np.abs(pblk).sum(axis=1).max() > pmax:
+                return False, None
+            c[k:kk + 1, l:l + dl] = -pblk
+            kk = k - 1
+        l += dl
+    return True, c
+
+
+def _move_schur_block(a, x, kl, ku):
+    """Move a diagonal Schur block to a new position by orthogonal swaps.
+
+    Equivalent of SLICOT MB03RX: move the diagonal block of the real
+    Schur matrix `a` starting at (0-based) index `ku` to index `kl`
+    (`kl` <= `ku`) by a sequence of orthogonal swaps of adjacent blocks
+    (LAPACK dtrexc), accumulating the transformations in `x`.  If two
+    adjacent blocks are too close to swap, the block above the failed
+    position is moved instead, as in MB03RX.
+
+    Parameters
+    ----------
+    a : (N, N) real ndarray
+        Matrix in real Schur canonical form.
+    x : (N, N) real ndarray
+        Transformation matrix to update.
+    kl, ku : int
+        Target and original (0-based) indices of the block to move.
+
+    Returns
+    -------
+    a, x : (N, N) real ndarrays
+        The reordered Schur matrix and updated transformation.
+    """
+    from scipy.linalg import lapack
+
+    pos = ku
+    while pos > kl:
+        # start index of the diagonal block immediately above
+        prev = pos - 1
+        if prev > 0 and a[prev, prev - 1] != 0.0:
+            prev = pos - 2
+        # swap the two adjacent blocks (1-based indices for LAPACK)
+        anew, xnew, info = lapack.dtrexc(a, x, pos + 1, prev + 1, wantq=1)
+        if info == 0:
+            a, x = anew, xnew
+        elif info != 1:
+            raise ValueError(
+                f'invalid argument {-info} to LAPACK dtrexc')
+        # on info == 1 the blocks were too close to swap and a, x are
+        # unchanged; continue by moving the block above instead
+        pos = prev
+    return a, x
+
+
+def _mb03rd_scipy(n, A, X, pmax):
+    """Block-diagonalize a real Schur form matrix.
+
+    Pure Python/scipy equivalent of the SLICOT routine MB03RD (as
+    wrapped by slycot.mb03rd) with jobx='U' and sort='N', i.e., the
+    Bavely--Stewart block-diagonalization algorithm: walk down the
+    quasi-triangular diagonal of `A` and try to decouple each diagonal
+    block from the trailing submatrix with a similarity transformation
+    [I P; 0 I], where P solves a Sylvester equation and its elementary
+    submatrices are bounded by `pmax` in infinity norm.  If no such P
+    exists, the 1x1 or 2x2 block of the trailing submatrix whose
+    eigenvalue is closest to the mean of the eigenvalues of the current
+    block is moved next to it by orthogonal swaps and merged into it,
+    and the decoupling is retried.
+
+    Parameters
+    ----------
+    n : int
+        Order of the matrices `A` and `X`.
+    A : (N, N) real ndarray
+        Matrix to block-diagonalize, in real Schur form.
+    X : (N, N) real ndarray
+        Initial transformation matrix (updated transformations are
+        accumulated by postmultiplication).
+    pmax : float
+        Upper bound on the infinity norm of elementary submatrices of
+        the individual transformations used for reduction.
+
+    Returns
+    -------
+    Ar : (N, N) real ndarray
+        Computed block-diagonal matrix, in real Schur canonical form.
+    Xr : (N, N) real ndarray
+        Product of `X` and the accumulated transformation.
+    blksizes : (M,) int ndarray
+        Orders of the resulting diagonal blocks.
+    eigvals : (N,) complex ndarray
+        Eigenvalues of `A`.
+
+    Notes
+    -----
+    Output convention matches slycot.mb03rd(n, A, X, pmax=pmax).
+    """
+    A = np.array(A, dtype=float)
+    X = np.array(X, dtype=float)
+
+    # smallest "safe" column norm for rescaling, as in MB03RD
+    safemin = np.finfo(np.float64).tiny / np.finfo(np.float64).eps
+
+    wr, wi = _schur_eigvals_quasi_triangular(A)
+    blksizes = []
+
+    l11 = 0
+    while l11 < n:
+        # current diagonal block A11 at (l11, l11), order da11;
+        # trailing block A22 at (l22, l22)
+        da11 = 2 if wi[l11] != 0.0 else 1
+        l22 = l11 + da11
+        while l22 < n:
+            # try to decouple A11 by solving -A11 P + P A22 = A12 with
+            # elementary submatrices of P bounded by pmax
+            ok, p = _sylvester_bounded(
+                A[l11:l22, l11:l22], A[l22:, l22:], A[l11:l22, l22:],
+                pmax)
+            if ok:
+                # store P in place of A12 (used for accumulation below)
+                A[l11:l22, l22:] = p
+                break
+            # decoupling failed: find the eigenvalue of A22 closest to
+            # the mean of the eigenvalues of A11 ...
+            rav = wr[l11:l22].sum() / da11
+            cav = np.abs(wi[l11:l22]).sum() / da11
+            k = l22
+            dist = np.hypot(rav - wr[l22], cav - wi[l22])
+            l = l22 + (2 if wi[l22] != 0.0 else 1)
+            while l < n:
+                c = np.hypot(rav - wr[l], cav - wi[l])
+                if c < dist:
+                    dist = c
+                    k = l
+                l += 2 if wi[l] != 0.0 else 1
+            # ... move that block to the leading position of A22 and
+            # extend A11 with it
+            A, X = _move_schur_block(A, X, l22, k)
+            wr, wi = _schur_eigvals_quasi_triangular(A)
+            da11 += 2 if wi[l22] != 0.0 else 1
+            l22 = l11 + da11
+        if l22 < n:
+            # accumulate the transformation [I P; 0 I] in X
+            X[:, l22:] += X[:, l11:l22] @ A[l11:l22, l22:]
+        # rescale to unit norm the columns of X which will not be
+        # modified again, transforming A11 accordingly
+        for j in range(l11, l22):
+            sc = np.linalg.norm(X[:, j])
+            if sc > safemin:
+                A[j, l11:l22] *= sc
+                X[:, j] /= sc
+                A[l11:l22, j] /= sc
+        if l22 < n:
+            # set A12 and A21 to zero
+            A[l11:l22, l22:] = 0.0
+            A[l22:, l11:l22] = 0.0
+        blksizes.append(da11)
+        l11 = l22
+
+    return A, X, np.array(blksizes, dtype=int), wr + 1j * wi
+
+
 def _bdschur_condmax_search(aschur, tschur, condmax):
     """Block-diagonal Schur decomposition search up to condmax.
 
@@ -338,7 +596,7 @@ def _bdschur_condmax_search(aschur, tschur, condmax):
     try:
         from slycot import mb03rd
     except ImportError:
-        raise ControlSlycot("can't find slycot module 'mb03rd'")
+        mb03rd = _mb03rd_scipy
 
     # see notes on RuntimeError below
     pmaxlower = None
