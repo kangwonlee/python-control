@@ -1479,7 +1479,19 @@ def gram(sys, type, method=None):
             # that slycot's sb03od computes the factor directly without
             # forming W (Hammarling's method), which is numerically
             # better for systems with nearly singular Gramians.
-            W = sp.linalg.cholesky(W)
+            try:
+                W = sp.linalg.cholesky(W)
+            except np.linalg.LinAlgError:
+                # W is numerically semi-definite: rounding in the Lyapunov
+                # solve can push its smallest eigenvalues slightly negative
+                # and Cholesky fails.  Recover a valid factor from the
+                # symmetric eigendecomposition W = V diag(w) V^T, clipping
+                # negative eigenvalues, then reduce to upper-triangular
+                # form with nonnegative diagonal (Cholesky convention).
+                w, V = sp.linalg.eigh(W)
+                F = np.sqrt(np.clip(w, 0., None))[:, np.newaxis] * V.T
+                W = np.linalg.qr(F, mode='r')
+                W *= np.where(np.diag(W) < 0, -1., 1.)[:, np.newaxis]
         return _ssmatrix(W)
 
     if type == 'c' or type == 'o':

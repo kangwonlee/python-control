@@ -237,6 +237,18 @@ class TestStatefbk:
         Ro = gram(sysd, 'of', method=method)
         np.testing.assert_array_almost_equal(Ro, Rotrue)
 
+    def testGramRcSemidefinite(self):
+        # scipy 'cf' path must not fail when the Gramian is singular
+        # (an uncontrollable state makes Cholesky reject it); the
+        # eigendecomposition fallback must still return a valid factor
+        A = np.diag([-1., -2., -3., -4., -5.])
+        B = np.array([[1.], [1.], [1.], [1.], [0.]])
+        sys = ss(A, B, np.eye(5), np.zeros((5, 1)))
+        Rc = gram(sys, 'cf', method='scipy')
+        Wc = gram(sys, 'c', method='scipy')
+        np.testing.assert_allclose(Rc.T @ Rc, Wc, atol=1e-12)
+        assert np.allclose(Rc, np.triu(Rc))
+
     def testGramsys(self):
         sys = tf([1.], [1., 1., 1.])
         with pytest.raises(ValueError) as excinfo:
