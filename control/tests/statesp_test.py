@@ -404,7 +404,6 @@ class TestStateSpace:
                 ss2tf(result).minreal(),
             )
 
-    @pytest.mark.slycot
     @pytest.mark.parametrize(
         "left, right, expected",
         [
@@ -479,7 +478,6 @@ class TestStateSpace:
             ss2tf(result).minreal(),
         )
 
-    @pytest.mark.slycot
     @pytest.mark.parametrize(
         "left, right, expected",
         [
@@ -595,7 +593,7 @@ class TestStateSpace:
         # Check that the output is the same as the input
         np.testing.assert_allclose(R.outputs, U)
 
-    @pytest.mark.slycot
+    @pytest.mark.slycot   # scipy minreal leaves residual states
     def test_truediv(self, sys222, sys322):
         """Test state space truediv"""
         for sys in [sys222, sys322]:
@@ -614,7 +612,7 @@ class TestStateSpace:
                 ss2tf(result).minreal(),
             )
 
-    @pytest.mark.slycot
+    @pytest.mark.slycot   # scipy minreal leaves residual states
     def test_rtruediv(self, sys222, sys322):
         """Test state space rtruediv"""
         for sys in [sys222, sys322]:

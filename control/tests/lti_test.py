@@ -57,7 +57,6 @@ class TestLTI:
         assert issiso(sys)
         assert issiso(sys, strict=True)
 
-    @pytest.mark.slycot
     def test_issiso_mimo(self):
         # MIMO transfer function
         sys = tf([[[-1, 41], [1]], [[1, 2], [3, 4]]],
@@ -194,8 +193,8 @@ class TestLTI:
         assert isctime(obj, strict=True) == strictref
 
     def p(*args):
-        # convenience for parametrize below
-        return pytest.param(*args, marks=pytest.mark.slycot)
+        # convenience for parametrize below (formerly added a slycot mark)
+        return pytest.param(*args)
 
     @pytest.mark.usefixtures("editsdefaults")
     @pytest.mark.parametrize("fcn", [ct.ss, ct.tf, ct.frd])

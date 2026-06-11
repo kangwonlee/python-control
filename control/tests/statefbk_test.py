@@ -799,10 +799,7 @@ class TestStatefbk:
         np.testing.assert_allclose(clsys0_lin.A, clsys2_lin.A)
 
 
-    @pytest.mark.parametrize('have_slycot',
-                             [pytest.param(True, marks=pytest.mark.slycot),
-                              pytest.param(False, marks=pytest.mark.noslycot)])
-    def test_lqr_integral_continuous(self, have_slycot):
+    def test_lqr_integral_continuous(self):
         # Generate a continuous-time system for testing
         sys = ct.rss(4, 4, 2, strictly_proper=True)
         sys.C = np.eye(4)       # reset output to be full state
@@ -864,10 +861,9 @@ class TestStatefbk:
         assert all(np.real(clsys.poles()) < 0)
 
         # Make sure controller infinite zero frequency gain
-        if have_slycot:
-            ctrl_tf = tf(ctrl)
-            assert abs(ctrl_tf(1e-9)[0][0]) > 1e6
-            assert abs(ctrl_tf(1e-9)[1][1]) > 1e6
+        ctrl_tf = tf(ctrl)
+        assert abs(ctrl_tf(1e-9)[0][0]) > 1e6
+        assert abs(ctrl_tf(1e-9)[1][1]) > 1e6
 
     def test_lqr_integral_discrete(self):
         # Generate a discrete-time system for testing
@@ -1287,7 +1283,7 @@ def test_create_statefbk_params(unicycle):
 @pytest.mark.parametrize(
     'method', [
         place, place_acker,
-        pytest.param(place_varga, marks=pytest.mark.slycot)])
+        place_varga])
 def test_place_variants(ny, nu, method):
     sys = ct.rss(states=2, inputs=nu, outputs=ny)
     desired_poles = -np.arange(1, sys.nstates + 1, 1)

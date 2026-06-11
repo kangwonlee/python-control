@@ -1554,7 +1554,19 @@ def _convert_to_transfer_function(
                     num_j, den_j = sp.signal.ss2tf(
                         sys.A, sys.B, sys.C, sys.D, input=j)
                     for i in range(sys.noutputs):
-                        num[i][j] = num_j[i]
+                        # Trim leading numerator coefficients that are
+                        # negligible relative to the largest num/den
+                        # coefficient.  This mirrors SLICOT routine TB04AD,
+                        # whose default tolerance (TOL1, defined in TB01ZD)
+                        # treats elements below N * EPS * MAX(NORM(A),
+                        # NORM(B)) as zero, so the numerator polynomials it
+                        # returns do not carry spurious high-order terms.
+                        num_ij = np.atleast_1d(num_j[i])
+                        tol = sys.nstates * np.finfo(float).eps * max(
+                            np.max(np.abs(num_ij)), np.max(np.abs(den_j)))
+                        significant = np.nonzero(np.abs(num_ij) > tol)[0]
+                        num[i][j] = num_ij[significant[0]:] \
+                            if significant.size > 0 else num_ij[-1:]
                         den[i][j] = den_j
 
         newsys = TransferFunction(num, den, sys.dt)

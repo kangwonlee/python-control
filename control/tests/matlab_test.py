@@ -486,21 +486,18 @@ class TestMatlab:
         ref = np.array([[44.8 - 21.4j, 0.], [0., 44.8 - 21.4j]])
         np.testing.assert_array_almost_equal(fr, ref)
 
-    @pytest.mark.slycot
     def testHsvd(self, siso):
         """Call hsvd()"""
         hsvd(siso.ss1)
         hsvd(siso.ss2)
         hsvd(siso.ss3)
 
-    @pytest.mark.slycot
     def testBalred(self, siso):
         """Call balred()"""
         balred(siso.ss1, 1)
         balred(siso.ss2, 2)
         balred(siso.ss3, [2, 2])
 
-    @pytest.mark.slycot
     def testModred(self, siso):
         """Call modred()"""
         modred(siso.ss1, [1])
@@ -508,7 +505,6 @@ class TestMatlab:
         modred(siso.ss1, [1], 'matchdc')
         modred(siso.ss1, [1], 'truncate')
 
-    @pytest.mark.slycot
     def testPlace_varga(self, siso):
         """Call place_varga()"""
         place_varga(siso.ss1.A, siso.ss1.B, [-2, -2])
@@ -551,7 +547,6 @@ class TestMatlab:
         obsv(siso.ss1.A, siso.ss1.C)
         obsv(siso.ss2.A, siso.ss2.C)
 
-    @pytest.mark.slycot
     def testGram(self, siso):
         """Call gram()"""
         gram(siso.ss1, 'c')
@@ -695,7 +690,6 @@ class TestMatlab:
         frd2 = frd(frd1.frdata[0, 0, :], omega)
         assert isinstance(frd2, FRD)
 
-    @pytest.mark.slycot
     def testMinreal(self, verbose=False):
         """Test a minreal model reduction"""
         # A = [-2, 0.5, 0; 0.5, -0.3, 0; 0, 0, -0.1]
@@ -714,7 +708,7 @@ class TestMatlab:
         assert sysr.ninputs == sys.ninputs
         assert sysr.noutputs == sys.noutputs
         np.testing.assert_array_almost_equal(
-            eigvals(sysr.A), [-2.136154, -0.1638459])
+            np.sort(eigvals(sysr.A)), np.sort([-2.136154, -0.1638459]))
 
         s = tf([1, 0], [1])
         h = (s+1)*(s+2.00000000001)/(s+2)/(s**2+s+1)

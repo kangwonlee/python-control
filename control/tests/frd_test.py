@@ -565,7 +565,6 @@ class TestFRD:
         np.testing.assert_array_almost_equal(expected_frd.omega, result.omega)
         np.testing.assert_array_almost_equal(expected_frd.frdata, result.frdata)
 
-    @pytest.mark.slycot
     def test_truediv_mimo_siso(self):
         omega = np.logspace(-1, 1, 10)
         tf_mimo = TransferFunction([1], [1, 0]) * np.eye(2)
@@ -590,7 +589,6 @@ class TestFRD:
         np.testing.assert_array_almost_equal(expected.omega, result.omega)
         np.testing.assert_array_almost_equal(expected.frdata, result.frdata)
 
-    @pytest.mark.slycot
     def test_rtruediv_mimo_siso(self):
         omega = np.logspace(-1, 1, 10)
         tf_mimo = TransferFunction([1], [1, 0]) * np.eye(2)

@@ -2681,6 +2681,10 @@ def _minreal_scipy(A, B, C, tol=0.0):
     routine TB01PD.  Returns the reduced matrices (Ar, Br, Cr); the
     feedthrough matrix D is not affected by minimal realization.
     """
+    # None means "use the default tolerance" (as in the Slycot wrappers,
+    # where f2py maps None for an optional scalar to its default value)
+    if tol is None:
+        tol = 0.0
     # Remove the uncontrollable subspace
     A, B, C = _staircase_controllable(A, B, C, tol)
     # Remove the unobservable subspace (controllability of the dual system)

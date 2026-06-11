@@ -80,8 +80,8 @@ fun_notinstance = {
 
 
 def p(*args):
-    # convenience for parametrize below
-    return pytest.param(*args, marks=pytest.mark.slycot)
+    # convenience for parametrize below (formerly added a slycot mark)
+    return pytest.param(*args)
 
 
 @pytest.mark.parametrize("fun, args, kwargs", [
