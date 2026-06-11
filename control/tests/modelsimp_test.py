@@ -19,7 +19,6 @@ from control.modelsimp import balred, eigensys_realization, hsvd, markov, \
 class TestModelsimp:
     """Test model reduction functions"""
 
-    @pytest.mark.slycot
     def testHSVD(self):
         A = np.array([[1., -2.], [3., -4.]])
         B = np.array([[5.], [7.]])
@@ -389,7 +388,6 @@ class TestModelsimp:
         np.testing.assert_array_almost_equal(rsys.D, Drtrue)
 
 
-    @pytest.mark.slycot
     def testBalredTruncate(self):
         # controlable canonical realization computed in matlab for the transfer
         # function:
@@ -414,14 +412,20 @@ class TestModelsimp:
         Crtrue = np.array([[0.9057, 0.4068]])
         Drtrue = np.array([[0.]])
 
-        # Look for possible changes in state in slycot
-        T1 = np.array([[1, 0], [0, -1]])
-        T2 = np.array([[-1, 0], [0, 1]])
-        T3 = np.array([[0, 1], [1, 0]])
-        for T in (T1, T2, T3):
-            if np.allclose(T @ Ar @ T, Artrue, atol=1e-2, rtol=1e-2):
-                # Apply a similarity transformation
-                Ar, Br, Cr = T @ Ar @ T, T @ Br, Cr @ T
+        # Look for possible changes in state in the algorithm used: a
+        # balanced realization with distinct Hankel singular values is
+        # unique only up to a signed permutation of the states, so try all
+        # signed permutations and apply the one that matches A, B, and C
+        # (checking A alone is ambiguous, e.g. diag(1, -1) and diag(-1, 1)
+        # transform A identically but B and C differently)
+        for T in (np.diag([s1, s2]) @ P
+                  for P in (np.eye(2), np.array([[0., 1.], [1., 0.]]))
+                  for s1 in (1, -1) for s2 in (1, -1)):
+            if np.allclose(T @ Ar @ T.T, Artrue, atol=1e-2, rtol=1e-2) and \
+               np.allclose(T @ Br, Brtrue, atol=1e-2, rtol=1e-2) and \
+               np.allclose(Cr @ T.T, Crtrue, atol=1e-2, rtol=1e-2):
+                # Apply the similarity transformation
+                Ar, Br, Cr = T @ Ar @ T.T, T @ Br, Cr @ T.T
                 break
 
         # Make sure we got the correct answer
@@ -430,7 +434,6 @@ class TestModelsimp:
         np.testing.assert_array_almost_equal(Cr, Crtrue, decimal=4)
         np.testing.assert_array_almost_equal(Dr, Drtrue, decimal=4)
 
-    @pytest.mark.slycot
     def testBalredMatchDC(self):
         # controlable canonical realization computed in matlab for the transfer
         # function:
@@ -457,14 +460,20 @@ class TestModelsimp:
         Crtrue = np.array([[1.36235673, 1.03114388]])
         Drtrue = np.array([[-0.08383902]])
 
-        # Look for possible changes in state in slycot
-        T1 = np.array([[1, 0], [0, -1]])
-        T2 = np.array([[-1, 0], [0, 1]])
-        T3 = np.array([[0, 1], [1, 0]])
-        for T in (T1, T2, T3):
-            if np.allclose(T @ Ar @ T, Artrue, atol=1e-2, rtol=1e-2):
-                # Apply a similarity transformation
-                Ar, Br, Cr = T @ Ar @ T, T @ Br, Cr @ T
+        # Look for possible changes in state in the algorithm used: a
+        # balanced realization with distinct Hankel singular values is
+        # unique only up to a signed permutation of the states, so try all
+        # signed permutations and apply the one that matches A, B, and C
+        # (checking A alone is ambiguous, e.g. diag(1, -1) and diag(-1, 1)
+        # transform A identically but B and C differently)
+        for T in (np.diag([s1, s2]) @ P
+                  for P in (np.eye(2), np.array([[0., 1.], [1., 0.]]))
+                  for s1 in (1, -1) for s2 in (1, -1)):
+            if np.allclose(T @ Ar @ T.T, Artrue, atol=1e-2, rtol=1e-2) and \
+               np.allclose(T @ Br, Brtrue, atol=1e-2, rtol=1e-2) and \
+               np.allclose(Cr @ T.T, Crtrue, atol=1e-2, rtol=1e-2):
+                # Apply the similarity transformation
+                Ar, Br, Cr = T @ Ar @ T.T, T @ Br, Cr @ T.T
                 break
 
         # Make sure we got the correct answer

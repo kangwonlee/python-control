@@ -14,9 +14,11 @@ import warnings
 
 # External packages and modules
 import numpy as np
+import scipy as sp
 
 from .exception import ControlArgument, ControlDimension, ControlSlycot
 from .iosys import isctime, isdtime
+from .mateqn import _slycot_or_scipy
 from .statefbk import gram
 from .statesp import StateSpace
 from .timeresp import TimeResponseData
@@ -294,10 +296,15 @@ def balanced_reduction(sys, orders, method='truncate', alpha=None):
     ------
     ValueError
         If `method` is not 'truncate' or 'matchdc'.
-    ImportError
-        If slycot routine ab09ad, ab09md, or ab09nd is not found.
     ValueError
         If there are more unstable modes than any value in orders.
+
+    Notes
+    -----
+    If slycot is installed, the SLICOT routines ab09ad/ab09md ('truncate')
+    and ab09nd ('matchdc') are used.  Otherwise a SciPy-based square-root
+    balance & truncate implementation (with singular perturbation
+    approximation for 'matchdc') is used.
 
     Examples
     --------
@@ -309,17 +316,22 @@ def balanced_reduction(sys, orders, method='truncate', alpha=None):
     """
     if method != 'truncate' and method != 'matchdc':
         raise ValueError("supported methods are 'truncate' or 'matchdc'")
-    elif method == 'truncate':
-        try:
-            from slycot import ab09ad, ab09md
-        except ImportError:
-            raise ControlSlycot(
-                "can't find slycot subroutine ab09md or ab09ad")
-    elif method == 'matchdc':
-        try:
-            from slycot import ab09nd
-        except ImportError:
-            raise ControlSlycot("can't find slycot subroutine ab09nd")
+
+    # Decide whether to use slycot or the scipy-based implementation
+    compute_method = _slycot_or_scipy(None)
+
+    if compute_method == 'slycot':
+        if method == 'truncate':
+            try:
+                from slycot import ab09ad, ab09md
+            except ImportError:
+                raise ControlSlycot(
+                    "can't find slycot subroutine ab09md or ab09ad")
+        elif method == 'matchdc':
+            try:
+                from slycot import ab09nd
+            except ImportError:
+                raise ControlSlycot("can't find slycot subroutine ab09nd")
 
     # Check for ss system object, need a utility for this?
 
@@ -348,6 +360,10 @@ def balanced_reduction(sys, orders, method='truncate', alpha=None):
         orders = [orders]
 
     for i in orders:
+        if compute_method == 'scipy':
+            rsys.append(_balred_scipy(sys, i, method, alpha))
+            continue
+
         n = np.size(sys.A, 0)
         m = np.size(sys.B, 1)
         p = np.size(sys.C, 0)
@@ -377,6 +393,145 @@ def balanced_reduction(sys, orders, method='truncate', alpha=None):
     # if orders was a list/vector, return a list/vector of systems
     else:
         return rsys
+
+
+def _balanced_realization_scipy(sys):
+    """Balanced realization of a stable system via the square-root method.
+
+    Returns the balanced realization (Ab, Bb, Cb) along with the Hankel
+    singular values hsv (in decreasing order).  States corresponding to
+    numerically zero Hankel singular values (nonminimal states) are
+    discarded, so the realization has len(hsv) states.
+
+    """
+    n = sys.nstates
+
+    # Cholesky factors of the Gramians: Wc = R^T R, Wo = S^T S
+    R = np.asarray(gram(sys, 'cf', method='scipy'))
+    S = np.asarray(gram(sys, 'of', method='scipy'))
+
+    # Hankel singular values are the singular values of S R^T, since
+    # sigma^2 = eig(R Wo R^T) = eig(Wo Wc)
+    U, hsv, Vh = np.linalg.svd(S @ R.T)
+
+    # Discard states that are nonminimal to working precision
+    tol = n * np.finfo(float).eps * (hsv[0] if n > 0 else 0.)
+    nmin = int(np.count_nonzero(hsv > tol))
+    U, V, hsv = U[:, :nmin], Vh[:nmin].T, hsv[:nmin]
+
+    # Projection matrices Tl, Tr with Tl^T Tr = I (since U^T S R^T V = Sigma)
+    sigma_isqrt = 1. / np.sqrt(hsv)
+    Tl = S.T @ U * sigma_isqrt
+    Tr = R.T @ V * sigma_isqrt
+
+    Ab = Tl.T @ sys.A @ Tr
+    Bb = Tl.T @ sys.B
+    Cb = sys.C @ Tr
+    return Ab, Bb, Cb, hsv
+
+
+def _balred_stable_scipy(sys, nr, method):
+    """Balanced reduction of a stable system to order nr (SciPy version).
+
+    Square-root balance & truncate (method='truncate', cf. SLICOT AB09AD)
+    or balance plus singular perturbation approximation (method='matchdc',
+    cf. SLICOT AB09ND).  Returns the reduced (Ar, Br, Cr, Dr) matrices.
+
+    """
+    Ab, Bb, Cb, hsv = _balanced_realization_scipy(sys)
+    D = np.asarray(sys.D)
+
+    nmin = len(hsv)
+    if nr > nmin:
+        warnings.warn(
+            "requested order %d is greater than the order of a minimal "
+            "realization (%d); reducing to order %d" % (nr, nmin, nmin))
+        nr = nmin
+
+    if method == 'truncate' or nr == nmin:
+        # Keep the leading nr states of the balanced realization
+        return Ab[:nr, :nr], Bb[:nr, :], Cb[:, :nr], D
+
+    # Singular perturbation approximation: residualize discarded states
+    A11, A12 = Ab[:nr, :nr], Ab[:nr, nr:]
+    A21, A22 = Ab[nr:, :nr], Ab[nr:, nr:]
+    B1, B2 = Bb[:nr, :], Bb[nr:, :]
+    C1, C2 = Cb[:, :nr], Cb[:, nr:]
+
+    # Solve A22 [X1 X2] = [A21 B2] with a single LU decomposition
+    A22I_A21_B2 = np.linalg.solve(A22, np.concatenate((A21, B2), axis=1))
+    A22I_A21 = A22I_A21_B2[:, :A21.shape[1]]
+    A22I_B2 = A22I_A21_B2[:, A21.shape[1]:]
+
+    Ar = A11 - A12 @ A22I_A21
+    Br = B1 - A12 @ A22I_B2
+    Cr = C1 - C2 @ A22I_A21
+    Dr = D - C2 @ A22I_B2
+    return Ar, Br, Cr, Dr
+
+
+def _balred_scipy(sys, nr, method, alpha):
+    """SciPy-based balanced reduction (SLICOT AB09AD/AB09MD/AB09ND).
+
+    If the system has alpha-unstable modes, it is first decomposed into
+    the direct sum of an alpha-stable and an alpha-unstable subsystem via
+    an ordered real Schur transformation [1]_; the stable part is reduced
+    and the unstable part is retained unchanged.  The reduced order nr
+    counts all states, including the retained unstable ones.
+
+    References
+    ----------
+    .. [1] C. S. Hsu and D. Hou, "Reducing unstable linear control
+       systems via real Schur transformation".  Electronics Letters,
+       27, 984-986, 1991.
+
+    """
+    A = np.asarray(sys.A)
+    B = np.asarray(sys.B)
+    C = np.asarray(sys.C)
+    D = np.asarray(sys.D)
+    n = A.shape[0]
+
+    if np.all(np.linalg.eigvals(A).real < alpha):
+        # Alpha-stable system; reduce directly
+        Ar, Br, Cr, Dr = _balred_stable_scipy(sys, nr, method)
+        return StateSpace(Ar, Br, Cr, Dr)
+
+    # Real Schur form with alpha-stable eigenvalues in the leading block
+    TS, Z, ns = sp.linalg.schur(
+        A, output='real', sort=lambda re, im: re < alpha)
+    nu = n - ns                 # number of alpha-unstable modes
+
+    if nr < nu:
+        raise ValueError(
+            "requested order %d is less than the number of unstable "
+            "modes %d" % (nr, nu))
+
+    if ns == 0:
+        # No stable part to reduce; return the system unchanged
+        return StateSpace(A, B, C, D)
+
+    # Block-decouple by solving the Sylvester equation A11 X - X A22 = -A12,
+    # so that T = Z [[I, X], [0, I]] gives T^-1 A T = diag(A11, A22)
+    A11, A12, A22 = TS[:ns, :ns], TS[:ns, ns:], TS[ns:, ns:]
+    X = sp.linalg.solve_sylvester(A11, -A22, -A12)
+
+    Bt = Z.T @ B                # T^-1 B = [[I, -X], [0, I]] Z^T B
+    Ct = C @ Z                  # C T = C Z [[I, X], [0, I]]
+    B1 = Bt[:ns, :] - X @ Bt[ns:, :]
+    B2 = Bt[ns:, :]
+    C1 = Ct[:, :ns]
+    C2 = Ct[:, :ns] @ X + Ct[:, ns:]
+
+    # Reduce the stable subsystem (D goes with the stable part)
+    subsys = StateSpace(A11, B1, C1, D)
+    Ars, Brs, Crs, Drs = _balred_stable_scipy(subsys, nr - nu, method)
+
+    # Reassemble with the unstable part leading (AB09MD/AB09ND convention)
+    Ar = sp.linalg.block_diag(A22, Ars)
+    Br = np.concatenate((B2, Brs), axis=0)
+    Cr = np.concatenate((C2, Crs), axis=1)
+    return StateSpace(Ar, Br, Cr, Drs)
 
 
 def minimal_realization(sys, tol=None, verbose=True):
