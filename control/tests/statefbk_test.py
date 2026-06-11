@@ -127,24 +127,28 @@ class TestStatefbk:
         Wo = np.transpose(obsv(A, C))
         np.testing.assert_array_almost_equal(Wc,Wo)
 
-    @pytest.mark.slycot
-    def testGramWc(self):
+    @pytest.mark.parametrize(
+        "method",
+        [None, 'scipy', pytest.param('slycot', marks=pytest.mark.slycot)])
+    def testGramWc(self, method):
         A = np.array([[1., -2.], [3., -4.]])
         B = np.array([[5., 6.], [7., 8.]])
         C = np.array([[4., 5.], [6., 7.]])
         D = np.array([[13., 14.], [15., 16.]])
         sys = ss(A, B, C, D)
         Wctrue = np.array([[18.5, 24.5], [24.5, 32.5]])
-        Wc = gram(sys, 'c')
+        Wc = gram(sys, 'c', method=method)
         np.testing.assert_array_almost_equal(Wc, Wctrue)
         sysd = ct.c2d(sys, 0.2)
         Wctrue = np.array([[3.666767, 4.853625],
                            [4.853625, 6.435233]])
-        Wc = gram(sysd, 'c')
+        Wc = gram(sysd, 'c', method=method)
         np.testing.assert_array_almost_equal(Wc, Wctrue)
 
-    @pytest.mark.slycot
-    def testGramWc2(self):
+    @pytest.mark.parametrize(
+        "method",
+        [None, 'scipy', pytest.param('slycot', marks=pytest.mark.slycot)])
+    def testGramWc2(self, method):
         A = np.array([[1., -2.], [3., -4.]])
         B = np.array([[5.], [7.]])
         C = np.array([[6., 8.]])
@@ -152,76 +156,85 @@ class TestStatefbk:
         sys = ss(A,B,C,D)
         Wctrue = np.array([[ 7.166667,  9.833333],
                            [ 9.833333,  13.5]])
-        Wc = gram(sys, 'c')
+        Wc = gram(sys, 'c', method=method)
         np.testing.assert_array_almost_equal(Wc, Wctrue)
         sysd = ct.c2d(sys, 0.2)
         Wctrue = np.array([[1.418978, 1.946180],
                            [1.946180, 2.670758]])
-        Wc = gram(sysd, 'c')
+        Wc = gram(sysd, 'c', method=method)
         np.testing.assert_array_almost_equal(Wc, Wctrue)
 
-    @pytest.mark.slycot
-    def testGramRc(self):
+    @pytest.mark.parametrize(
+        "method",
+        [None, 'scipy', pytest.param('slycot', marks=pytest.mark.slycot)])
+    def testGramRc(self, method):
         A = np.array([[1., -2.], [3., -4.]])
         B = np.array([[5., 6.], [7., 8.]])
         C = np.array([[4., 5.], [6., 7.]])
         D = np.array([[13., 14.], [15., 16.]])
         sys = ss(A, B, C, D)
-        Rctrue = np.array([[4.30116263, 5.6961343], [0., 0.23249528]])
-        Rc = gram(sys, 'cf')
+        Rctrue = np.array([[4.30116263, 5.6961343],
+                           [0., 0.23249528]])
+        Rc = gram(sys, 'cf', method=method)
         np.testing.assert_array_almost_equal(Rc, Rctrue)
         sysd = ct.c2d(sys, 0.2)
         Rctrue = np.array([[1.91488054, 2.53468814],
                            [0.        , 0.10290372]])
-        Rc = gram(sysd, 'cf')
+        Rc = gram(sysd, 'cf', method=method)
         np.testing.assert_array_almost_equal(Rc, Rctrue)
 
-    @pytest.mark.slycot
-    def testGramWo(self):
+    @pytest.mark.parametrize(
+        "method",
+        [None, 'scipy', pytest.param('slycot', marks=pytest.mark.slycot)])
+    def testGramWo(self, method):
         A = np.array([[1., -2.], [3., -4.]])
         B = np.array([[5., 6.], [7., 8.]])
         C = np.array([[4., 5.], [6., 7.]])
         D = np.array([[13., 14.], [15., 16.]])
         sys = ss(A, B, C, D)
         Wotrue = np.array([[257.5, -94.5], [-94.5, 56.5]])
-        Wo = gram(sys, 'o')
+        Wo = gram(sys, 'o', method=method)
         np.testing.assert_array_almost_equal(Wo, Wotrue)
         sysd = ct.c2d(sys, 0.2)
         Wotrue = np.array([[ 1305.369179, -440.046414],
                            [ -440.046414,  333.034844]])
-        Wo = gram(sysd, 'o')
+        Wo = gram(sysd, 'o', method=method)
         np.testing.assert_array_almost_equal(Wo, Wotrue)
 
-    @pytest.mark.slycot
-    def testGramWo2(self):
+    @pytest.mark.parametrize(
+        "method",
+        [None, 'scipy', pytest.param('slycot', marks=pytest.mark.slycot)])
+    def testGramWo2(self, method):
         A = np.array([[1., -2.], [3., -4.]])
         B = np.array([[5.], [7.]])
         C = np.array([[6., 8.]])
         D = np.array([[9.]])
         sys = ss(A,B,C,D)
         Wotrue = np.array([[198., -72.], [-72., 44.]])
-        Wo = gram(sys, 'o')
+        Wo = gram(sys, 'o', method=method)
         np.testing.assert_array_almost_equal(Wo, Wotrue)
         sysd = ct.c2d(sys, 0.2)
         Wotrue = np.array([[ 1001.835511, -335.337663],
                            [ -335.337663,  263.355793]])
-        Wo = gram(sysd, 'o')
+        Wo = gram(sysd, 'o', method=method)
         np.testing.assert_array_almost_equal(Wo, Wotrue)
 
-    @pytest.mark.slycot
-    def testGramRo(self):
+    @pytest.mark.parametrize(
+        "method",
+        [None, 'scipy', pytest.param('slycot', marks=pytest.mark.slycot)])
+    def testGramRo(self, method):
         A = np.array([[1., -2.], [3., -4.]])
         B = np.array([[5., 6.], [7., 8.]])
         C = np.array([[4., 5.], [6., 7.]])
         D = np.array([[13., 14.], [15., 16.]])
         sys = ss(A, B, C, D)
         Rotrue = np.array([[16.04680654, -5.8890222], [0., 4.67112593]])
-        Ro = gram(sys, 'of')
+        Ro = gram(sys, 'of', method=method)
         np.testing.assert_array_almost_equal(Ro, Rotrue)
         sysd = ct.c2d(sys, 0.2)
         Rotrue = np.array([[ 36.12989315, -12.17956588],
                            [  0.        ,  13.59018097]])
-        Ro = gram(sysd, 'of')
+        Ro = gram(sysd, 'of', method=method)
         np.testing.assert_array_almost_equal(Ro, Rotrue)
 
     def testGramsys(self):
@@ -317,7 +330,6 @@ class TestStatefbk:
         with pytest.raises(ValueError):
             place(A, B, P_repeated)
 
-    @pytest.mark.slycot
     def testPlace_varga_continuous(self):
         """
         Check that we can place eigenvalues for dtime=False
@@ -344,7 +356,6 @@ class TestStatefbk:
         self.checkPlaced(P, P_placed)
 
 
-    @pytest.mark.slycot
     def testPlace_varga_continuous_partial_eigs(self):
         """
         Check that we are able to use the alpha parameter to only place
@@ -364,7 +375,6 @@ class TestStatefbk:
         # No guarantee of the ordering, so sort them
         self.checkPlaced(P_expected, P_placed)
 
-    @pytest.mark.slycot
     def testPlace_varga_discrete(self):
         """
         Check that we can place poles using dtime=True (discrete time)
@@ -378,7 +388,6 @@ class TestStatefbk:
         # No guarantee of the ordering, so sort them
         self.checkPlaced(P, P_placed)
 
-    @pytest.mark.slycot
     def testPlace_varga_discrete_partial_eigs(self):
         """"
         Check that we can only assign a single eigenvalue in the discrete

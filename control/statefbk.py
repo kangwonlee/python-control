@@ -12,10 +12,10 @@ import scipy as sp
 
 from . import statesp
 from .config import _process_legacy_keyword
-from .exception import ControlArgument, ControlSlycot
+from .exception import ControlArgument, ControlDimension, ControlSlycot
 from .iosys import _process_indices, _process_labels, isctime, isdtime
 from .lti import LTI
-from .mateqn import care, dare
+from .mateqn import care, dare, _slycot_or_scipy
 from .nlsys import NonlinearIOSystem, interconnect
 from .statesp import StateSpace, _ssmatrix, ss
 
@@ -140,11 +140,12 @@ def place_varga(A, B, p, dtime=False, alpha=None):
 
     Notes
     -----
-    This function is a wrapper for the Slycot function sb01bd, which
-    implements the pole placement algorithm of Varga [1]_. In contrast
-    to the algorithm used by `place`, the Varga algorithm can place
-    multiple poles at the same location. The placement, however, may
-    not be as robust.
+    This function implements the pole placement algorithm of Varga
+    [1]_, using the Slycot function sb01bd if the slycot package is
+    available and a scipy-based implementation of the same Schur method
+    otherwise. In contrast to the algorithm used by `place`, the Varga
+    algorithm can place multiple poles at the same location. The
+    placement, however, may not be as robust.
 
     References
     ----------
@@ -159,11 +160,11 @@ def place_varga(A, B, p, dtime=False, alpha=None):
 
     """
 
-    # Make sure that Slycot is installed
+    # Use slycot if it is installed, otherwise fall back to scipy
     try:
         from slycot import sb01bd
     except ImportError:
-        raise ControlSlycot("can't find slycot module sb01bd")
+        return _place_varga_scipy(A, B, p, dtime, alpha)
 
     # Convert the system inputs to NumPy arrays
     A_mat = _ssmatrix(A, square=True, name="A")
@@ -205,6 +206,273 @@ def place_varga(A, B, p, dtime=False, alpha=None):
 
     # Return the gain matrix, with MATLAB gain convention
     return -F
+
+
+def _conjugate_groups(vals, tol=1e-12):
+    """Group a self-conjugate list of values into reals and conjugate pairs.
+
+    Returns a list of tuples (value, size) where size is 1 for a real
+    value and 2 for a complex conjugate pair (value has positive
+    imaginary part).
+    """
+    pool = list(np.atleast_1d(np.asarray(vals, dtype=complex)))
+    groups = []
+    while pool:
+        v = pool.pop(0)
+        if abs(v.imag) <= tol * max(1.0, abs(v)):
+            groups.append((complex(v.real, 0.0), 1))
+        else:
+            # Find and remove the conjugate partner
+            j = int(np.argmin([abs(np.conj(v) - q) for q in pool]))
+            pool.pop(j)
+            groups.append((v if v.imag > 0 else np.conj(v), 2))
+    return groups
+
+
+def _expand_group(value, size):
+    """Expand a (value, size) group into a list of eigenvalues."""
+    if size == 1:
+        return [value]
+    return [value, np.conj(value)]
+
+
+def _place_select_poles(poles, movable):
+    """Select which of the desired poles to assign to the movable eigenvalues.
+
+    Mirrors the strategy of SLICOT routines SB01BD/SB01BX: as many poles
+    as there are movable eigenvalues are assigned; when there are more
+    poles than movable eigenvalues, each movable eigenvalue is replaced
+    by the nearest remaining pole.  When there are fewer poles than
+    movable eigenvalues, the remaining movable eigenvalues are kept at
+    their current locations.
+
+    Returns a self-conjugate array of len(movable) target eigenvalues.
+    """
+    poles = np.atleast_1d(np.asarray(poles, dtype=complex))
+    movable = np.atleast_1d(np.asarray(movable, dtype=complex))
+    if len(poles) == len(movable):
+        return poles
+
+    pgroups = _conjugate_groups(poles)
+    mgroups = _conjugate_groups(movable)
+    targets = []
+
+    if len(poles) > len(movable):
+        # More poles than movable eigenvalues: replace each movable
+        # eigenvalue (or conjugate pair) with the nearest pole (or pair)
+        for mv, ms in mgroups:
+            cand = [i for i, (pv, ps) in enumerate(pgroups) if ps == ms]
+            if cand:
+                i = min(cand, key=lambda i: abs(pgroups[i][0] - mv))
+                targets += _expand_group(*pgroups.pop(i))
+            elif ms == 2:
+                # Assign two real poles to a complex pair
+                reals = [i for i, (pv, ps) in enumerate(pgroups) if ps == 1]
+                if len(reals) < 2:
+                    raise ControlArgument(
+                        "could not find a self-conjugate subset of poles "
+                        "to assign to the movable eigenvalues")
+                for _ in range(2):
+                    reals = [i for i, (pv, ps) in enumerate(pgroups)
+                             if ps == 1]
+                    i = min(reals, key=lambda i: abs(pgroups[i][0] - mv))
+                    targets += _expand_group(*pgroups.pop(i))
+            else:
+                raise ControlArgument(
+                    "could not find a real pole to assign to a real "
+                    "movable eigenvalue")
+    else:
+        # Fewer poles than movable eigenvalues: each pole replaces the
+        # nearest movable eigenvalue; remaining eigenvalues are kept
+        for pv, ps in pgroups:
+            cand = [i for i, (mv, ms) in enumerate(mgroups) if ms == ps]
+            if not cand:
+                raise ControlArgument(
+                    "could not match desired poles with movable "
+                    "eigenvalues of the same type (real/complex)")
+            i = min(cand, key=lambda i: abs(mgroups[i][0] - pv))
+            mgroups.pop(i)
+            targets += _expand_group(pv, ps)
+        for mv, ms in mgroups:
+            targets += _expand_group(mv, ms)
+
+    return np.array(targets)
+
+
+def _place_sequential(A, B, poles):
+    """Multi-input pole placement allowing repeated poles (Varga, 1981).
+
+    Used when scipy.signal.place_poles refuses repeated poles with
+    multiplicity greater than rank(B) in the multi-input case.  Assigns
+    one real eigenvalue or one complex conjugate pair at a time: the
+    eigenvalue to be moved is brought to the trailing position of a real
+    Schur form of the current closed loop and replaced via a feedback
+    that acts only on the trailing 1x1 or 2x2 block, leaving all other
+    eigenvalues untouched (cf. SLICOT routine SB01BD).
+    """
+    n = A.shape[0]
+    nin = B.shape[1]
+    K = np.zeros((nin, n))
+    assigned = []
+    tgroups = _conjugate_groups(poles)
+
+    while tgroups:
+        Acl = A - B @ K
+        # Eigenvalues not yet assigned (multiset difference)
+        remaining = list(np.linalg.eigvals(Acl))
+        for a in assigned:
+            remaining.pop(int(np.argmin([abs(v - a) for v in remaining])))
+        rgroups = _conjugate_groups(remaining)
+
+        # Pick the next pole (or pair) and the nearest eigenvalue group
+        # of the same type; otherwise pair up real values to keep the
+        # set of eigenvalues being replaced self-conjugate
+        tval, tsize = tgroups.pop(0)
+        targets = _expand_group(tval, tsize)
+        cand = [i for i, (rv, rs) in enumerate(rgroups) if rs == tsize]
+        if cand:
+            i = min(cand, key=lambda i: abs(rgroups[i][0] - tval))
+            chosen = _expand_group(*rgroups[i])
+        elif tsize == 1:
+            # Assign two real poles to a complex eigenvalue pair
+            t2 = [j for j, (tv, ts) in enumerate(tgroups) if ts == 1]
+            pairs = [i for i, (rv, rs) in enumerate(rgroups) if rs == 2]
+            if not t2 or not pairs:
+                raise ControlArgument(
+                    "cannot assign a real pole to the remaining "
+                    "complex eigenvalues")
+            targets += _expand_group(*tgroups.pop(t2[0]))
+            i = min(pairs, key=lambda i: abs(rgroups[i][0] - tval))
+            chosen = _expand_group(*rgroups[i])
+        else:
+            # Assign a complex pole pair to two real eigenvalues
+            reals = sorted(
+                [i for i, (rv, rs) in enumerate(rgroups) if rs == 1],
+                key=lambda i: abs(rgroups[i][0] - tval))
+            if len(reals) < 2:
+                raise ControlArgument(
+                    "cannot assign a complex pole pair to the remaining "
+                    "real eigenvalues")
+            chosen = [rgroups[i][0] for i in reals[:2]]
+
+        # Reorder the Schur form so the chosen eigenvalues come last
+        tol = np.sqrt(np.finfo(float).eps) * max(
+            1.0, np.linalg.norm(Acl, 2))
+
+        def leading(re, im, chosen=chosen, tol=tol):
+            return all(abs(complex(re, im) - c) > tol for c in chosen)
+
+        T, Z, _ = sp.linalg.schur(Acl, output='real', sort=leading)
+
+        # Compute a feedback acting only on the trailing block; this
+        # leaves the leading (already assigned or untouched) eigenvalues
+        # unchanged
+        G = Z.T @ B
+        s = len(chosen)
+        if s == 1:
+            g = G[-1:, :]
+            if not np.any(g):
+                raise ValueError(
+                    "system not reachable; pole placement invalid")
+            k2 = np.linalg.pinv(g) * (T[-1, -1] - targets[0].real)
+        else:
+            T22 = T[-2:, -2:]
+            G2 = G[-2:, :]
+            # Real 2x2 matrix with the desired eigenvalues
+            if abs(targets[0].imag) > 0:
+                M = np.array([[targets[0].real, targets[0].imag],
+                              [-targets[0].imag, targets[0].real]])
+            else:
+                M = np.diag([targets[0].real, targets[1].real])
+            if np.linalg.matrix_rank(G2) >= 2:
+                k2 = np.linalg.pinv(G2) @ (T22 - M)
+            else:
+                # Rank-one input on this block: reduce to single input
+                u, sv, vt = np.linalg.svd(G2)
+                b2 = u[:, :1] * sv[0]
+                k2 = vt[:1, :].T @ np.asarray(place_acker(T22, b2, targets))
+        K = K + np.hstack([np.zeros((nin, n - s)), k2]) @ Z.T
+        assigned += targets
+
+    return K
+
+
+def _place_varga_scipy(A, B, p, dtime=False, alpha=None):
+    """Scipy-based implementation of place_varga.
+
+    Implements the Schur method of Varga [1] following SLICOT routine
+    SB01BD: a real Schur decomposition separates the eigenvalues to be
+    kept (real part, or modulus for discrete time, not greater than
+    alpha) from the assignable ones, and the poles are assigned on the
+    assignable block only, leaving the kept eigenvalues untouched.
+
+    [1] Varga A. "A Schur method for pole assignment."  IEEE Trans.
+        Automatic Control, Vol. AC-26, pp. 517-519, 1981.
+    """
+    # Convert the system inputs to NumPy arrays
+    A_mat = np.array(A)
+    B_mat = np.array(B)
+    if (A_mat.shape[0] != A_mat.shape[1] or A_mat.shape[0] != B_mat.shape[0]):
+        raise ControlDimension("matrix dimensions are incorrect")
+
+    # Compute the system eigenvalues and convert poles to numpy array
+    system_eigs = np.linalg.eig(A_mat)[0]
+    placed_eigs = np.atleast_1d(np.squeeze(np.asarray(p)))
+
+    if alpha is None:
+        # place_varga ignores eigenvalues with real part less than alpha
+        # (continuous time) or with modulus less than alpha (discrete
+        # time); by default, compute alpha such that all eigenvalues are
+        # assignable (see place_varga for details)
+        if dtime:
+            alpha = 0.0
+        else:
+            alpha = -2*abs(min(system_eigs.real))
+    elif dtime and alpha < 0.0:
+        raise ValueError("Discrete time systems require alpha > 0")
+
+    # Real Schur decomposition with the eigenvalues to keep (not greater
+    # than alpha) ordered first; the trailing block is assignable
+    if dtime:
+        def keep(re, im, alpha=alpha):
+            return np.hypot(re, im) <= alpha
+    else:
+        def keep(re, im, alpha=alpha):
+            return re <= alpha
+    T, Z, nfixed = sp.linalg.schur(A_mat, output='real', sort=keep)
+
+    n = A_mat.shape[0]
+    nin = B_mat.shape[1]
+    nmov = n - nfixed
+    if nmov == 0:
+        # No assignable eigenvalues; nothing to do
+        return _ssmatrix(np.zeros((nin, n)))
+
+    # Assignable subsystem in Schur coordinates
+    A22 = T[nfixed:, nfixed:]
+    B2 = Z[:, nfixed:].T @ B_mat
+
+    # Select the target eigenvalues for the assignable block (assigns
+    # min(len(p), nmov) poles, keeping any leftover movable eigenvalues)
+    targets = _place_select_poles(
+        placed_eigs, np.linalg.eigvals(A22))
+
+    # Place the eigenvalues of the assignable block
+    try:
+        K2 = sp.signal.place_poles(A22, B2, targets).gain_matrix
+    except ValueError:
+        # scipy.signal.place_poles refuses poles repeated more than
+        # rank(B) times; fall back to methods that can handle this
+        if nin == 1:
+            K2 = np.asarray(place_acker(A22, B2, targets))
+        else:
+            K2 = _place_sequential(A22, B2, targets)
+
+    # Map the feedback back to the original coordinates; the closed loop
+    # A - B K is block triangular in Schur coordinates, with the kept
+    # eigenvalues unchanged in the leading block
+    K = np.hstack([np.zeros((nin, nfixed)), K2]) @ Z.T
+    return _ssmatrix(K)
 
 
 # Contributed by Roberto Bucher <roberto.bucher@supsi.ch>
@@ -1117,7 +1385,7 @@ def obsv(A, C, t=None):
     return obsv
 
 
-def gram(sys, type):
+def gram(sys, type, method=None):
     """Gramian (controllability or observability).
 
     Parameters
@@ -1128,6 +1396,10 @@ def gram(sys, type):
         Type of desired computation.  `type` is either 'c' (controllability)
         or 'o' (observability). To compute the Cholesky factors of Gramians
         use 'cf' (controllability) or 'of' (observability).
+    method : str, optional
+        Set the method used for computing the result.  Current methods are
+        'slycot' and 'scipy'.  If set to None (default), try 'slycot' first
+        and then 'scipy'.
 
     Returns
     -------
@@ -1142,8 +1414,17 @@ def gram(sys, type):
         * if system is unstable (sys.A has eigenvalues not in left half plane).
 
     ControlSlycot
-        If slycot routine sb03md cannot be found or
-        if slycot routine sb03od cannot be found.
+        If method is 'slycot' and slycot routine sb03md or sb03od
+        cannot be found.
+
+    Notes
+    -----
+    The 'scipy' method computes the Gramian by solving a Lyapunov
+    equation and, for type 'cf'/'of', obtains the Cholesky factor from
+    the computed Gramian.  The 'slycot' method computes the Cholesky
+    factor directly without forming the Gramian (Hammarling's method,
+    slycot routine sb03od), which is numerically more reliable for
+    systems with nearly singular Gramians.
 
     Examples
     --------
@@ -1176,6 +1457,30 @@ def gram(sys, type):
 
         if np.any(np.abs(sys.poles()) >= 1.):
             raise ValueError("Oops, the system is unstable!")
+
+    # Decide what method to use
+    method = _slycot_or_scipy(method)
+
+    if method == 'scipy':
+        # Compute the Gramian by solving a Lyapunov equation
+        A = np.array(sys.A)
+        if type in ('c', 'cf'):
+            if dico == 'C':
+                W = sp.linalg.solve_continuous_lyapunov(A, -sys.B @ sys.B.T)
+            else:
+                W = sp.linalg.solve_discrete_lyapunov(A, sys.B @ sys.B.T)
+        else:
+            if dico == 'C':
+                W = sp.linalg.solve_continuous_lyapunov(A.T, -sys.C.T @ sys.C)
+            else:
+                W = sp.linalg.solve_discrete_lyapunov(A.T, sys.C.T @ sys.C)
+        if type in ('cf', 'of'):
+            # Upper triangular Cholesky factor R, with W = R^T R.  Note
+            # that slycot's sb03od computes the factor directly without
+            # forming W (Hammarling's method), which is numerically
+            # better for systems with nearly singular Gramians.
+            W = sp.linalg.cholesky(W)
+        return _ssmatrix(W)
 
     if type == 'c' or type == 'o':
         # Compute Gramian by the Slycot routine sb03md
